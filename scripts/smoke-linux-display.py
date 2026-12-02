@@ -32,17 +32,17 @@ def wait_for(predicate, seconds=15):
 
 def capture(evidence, name, env, require_fixture=False):
     raw = sp.check_output(["xwd", "-root", "-silent"], env=env, timeout=5)
-    # Xvfb 24-bit TrueColor ZPixmap is stored as 32-bit BGRX pixels.
+    # xwd can write either padded 24-bit BGR or 32-bit BGRX for a 24-bit ZPixmap.
     header = struct.unpack(">25I", raw[:100])
     size, version, fmt, depth, width, height, offset, order = header[:8]
     bits, stride = header[11:13]
     colors = header[19]
-    if (version, fmt, depth, offset, order, bits) != (7, 2, 24, 0, 0, 32):
+    if (version, fmt, depth, offset, order) != (7, 2, 24, 0, 0) or bits not in (24, 32):
         raise RuntimeError(f"unsupported XWD fixture format: {header}")
     if header[14:17] != (0xFF0000, 0xFF00, 0xFF):
         raise RuntimeError(f"unexpected XWD channel masks: {header}")
     image = Image.frombytes("RGB", (width, height), raw[size + colors * 12:],
-                            "raw", "BGRX", stride, 1)
+                            "raw", "BGR" if bits == 24 else "BGRX", stride, 1)
     if all(lo == hi for lo, hi in image.getextrema()):
         raise RuntimeError("blank display capture")
     if require_fixture:
