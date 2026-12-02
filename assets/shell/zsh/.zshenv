@@ -35,8 +35,8 @@ if [[ -o interactive && -z "${KORAL_SHELL_INTEGRATION:-}" ]]; then
         fi
         printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$(__koral_urlencode "$PWD")"
         printf '\e]133;A\a'
-        if [[ "${PS1:-}" != *"133;B"* ]]; then
-            PS1="${PS1:-}%{\e]133;B\a%}"
+        if [[ "${PS1:-}" != *$'\e]133;B\a'* ]]; then
+            PS1="${PS1:-}"$'%{\e]133;B\a%}'
         fi
     }
 

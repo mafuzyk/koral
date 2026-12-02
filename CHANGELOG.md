@@ -29,7 +29,8 @@ this prerelease; Koral 1.2.1 remains the stable release.
 - LF checkout rules for Unix shell integration and executable scripts;
   Arch WSL2 regression testing without requiring WSL for Windows users.
 - Bash, Zsh and Fish emit bounded URL-encoded command metadata; Bash
-  respects history exclusions. PowerShell distinguishes new script failures
+   respects history exclusions and Zsh emits a real prompt-end escape sequence.
+   PowerShell distinguishes new script failures
   from stale native exit codes. Command block folding and output reuse now
   account for explicit continuation lines as well as soft wraps.
 - Reuse uniquely owned row projection buffers without mutating shared frame

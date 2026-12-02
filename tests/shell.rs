@@ -370,7 +370,7 @@ fn run_interactive_pty(program: &str, home: &Path, extra_env: HashMap<String, St
                     {
                         let _ = writer.write_all(b"\x1b[?62;22c");
                     }
-                    if !sent_commands && out.windows(5).any(|w| w == b"133;B") {
+                    if !sent_commands && contains_tail_subslice(&out, prev_len, b"\x1b]133;B\x07") {
                         writer
                             .write_all(b"true\nfalse\nexit\n")
                             .expect("write shell smoke commands");
@@ -418,7 +418,11 @@ fn assert_live_shell(program: &str, home: &Path, runtime: &Path) {
 
     let empty = |_: &str| None;
     let inj = plan(program, &empty, runtime);
-    let env: HashMap<String, String> = inj.env.into_iter().collect();
+    let mut env: HashMap<String, String> = inj.env.into_iter().collect();
+    if program == "zsh" {
+        // Ubuntu's global completion setup can wait for confirmation before showing a prompt.
+        env.insert("skip_global_compinit".into(), "1".into());
+    }
     let out = run_interactive_pty(program, home, env);
     let mut scanner = Scanner::default();
     let mut marks = Vec::new();
@@ -427,6 +431,11 @@ fn assert_live_shell(program: &str, home: &Path, runtime: &Path) {
             marks.push(m);
         }
     });
+    assert!(
+        marks.contains(&Mark::PromptEnd),
+        "{program} emitted no prompt-end mark: {:?}",
+        String::from_utf8_lossy(&out)
+    );
     assert!(
         marks.contains(&Mark::CommandEnd(Some(0))),
         "{program} marks: {marks:?}"
