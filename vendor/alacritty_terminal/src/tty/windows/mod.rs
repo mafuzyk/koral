@@ -13,7 +13,8 @@ mod blocking;
 mod child;
 mod conpty;
 
-use blocking::{UnblockedReader, UnblockedWriter};
+use blocking::UnblockedReader;
+pub use blocking::UnblockedWriter;
 use conpty::Conpty as Backend;
 use miow::pipe::{AnonRead, AnonWrite};
 use polling::{Event, Poller};
@@ -27,7 +28,7 @@ type WritePipe = UnblockedWriter<AnonWrite>;
 pub struct Pty {
     // XXX: Backend is required to be the first field, to ensure correct drop order. Dropping
     // `conout` before `backend` will cause a deadlock (with Conpty).
-    backend: Backend,
+    backend: Option<Backend>,
     conout: ReadPipe,
     conin: WritePipe,
     child_watcher: ChildExitWatcher,
@@ -44,7 +45,12 @@ impl Pty {
         conin: impl Into<WritePipe>,
         child_watcher: ChildExitWatcher,
     ) -> Self {
-        Self { backend: backend.into(), conout: conout.into(), conin: conin.into(), child_watcher }
+        Self {
+            backend: Some(backend.into()),
+            conout: conout.into(),
+            conin: conin.into(),
+            child_watcher,
+        }
     }
 
     pub fn child_watcher(&self) -> &ChildExitWatcher {
@@ -68,9 +74,12 @@ impl EventedReadWrite for Pty {
         interest: polling::Event,
         poll_opts: polling::PollMode,
     ) -> io::Result<()> {
-        self.conin.register(poll, with_key(interest, PTY_READ_WRITE_TOKEN), poll_opts);
-        self.conout.register(poll, with_key(interest, PTY_READ_WRITE_TOKEN), poll_opts);
-        self.child_watcher.register(poll, with_key(interest, PTY_CHILD_EVENT_TOKEN));
+        self.conin
+            .register(poll, with_key(interest, PTY_READ_WRITE_TOKEN), poll_opts);
+        self.conout
+            .register(poll, with_key(interest, PTY_READ_WRITE_TOKEN), poll_opts);
+        self.child_watcher
+            .register(poll, with_key(interest, PTY_CHILD_EVENT_TOKEN));
 
         Ok(())
     }
@@ -82,9 +91,12 @@ impl EventedReadWrite for Pty {
         interest: polling::Event,
         poll_opts: polling::PollMode,
     ) -> io::Result<()> {
-        self.conin.register(poll, with_key(interest, PTY_READ_WRITE_TOKEN), poll_opts);
-        self.conout.register(poll, with_key(interest, PTY_READ_WRITE_TOKEN), poll_opts);
-        self.child_watcher.register(poll, with_key(interest, PTY_CHILD_EVENT_TOKEN));
+        self.conin
+            .register(poll, with_key(interest, PTY_READ_WRITE_TOKEN), poll_opts);
+        self.conout
+            .register(poll, with_key(interest, PTY_READ_WRITE_TOKEN), poll_opts);
+        self.child_watcher
+            .register(poll, with_key(interest, PTY_CHILD_EVENT_TOKEN));
 
         Ok(())
     }
@@ -121,7 +133,28 @@ impl EventedPty for Pty {
 
 impl OnResize for Pty {
     fn on_resize(&mut self, window_size: WindowSize) {
-        self.backend.on_resize(window_size)
+        if let Some(backend) = &mut self.backend {
+            backend.on_resize(window_size)
+        }
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        // Older Windows versions can block inside ClosePseudoConsole until
+        // its output is consumed. Keep draining the asynchronous read pipe
+        // while closing, rather than dropping it before the pseudoconsole.
+        if let Some(backend) = self.backend.take() {
+            let close = std::thread::spawn(move || drop(backend));
+            let mut buf = [0u8; 8192];
+            while !close.is_finished() {
+                match io::Read::read(&mut self.conout, &mut buf) {
+                    Ok(n) if n > 0 => {}
+                    _ => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+            let _ = close.join();
+        }
     }
 }
 
@@ -160,7 +193,9 @@ fn cmdline(config: &Options) -> String {
     let shell = config.shell.as_ref().unwrap_or(&default_shell);
 
     let mut cmd = String::new();
-    cmd.push_str(&shell.program);
+    // CreateProcessW otherwise treats a path containing spaces as an ambiguous
+    // executable name (and may try a different executable).
+    push_escaped_arg(&mut cmd, &shell.program);
 
     for arg in &shell.args {
         cmd.push(' ');
@@ -230,6 +265,7 @@ mod test {
             drain_on_exit: true,
             env: Default::default(),
             escape_args: false,
+            conpty_runtime: None,
         };
         assert_eq!(cmdline(&options), "echo hello world");
 

@@ -16,7 +16,14 @@ fn errors(source: &str) -> Vec<String> {
 fn an_empty_file_gives_the_defaults() {
     let config = config("");
     assert_eq!(config, Config::default());
-    assert_eq!(config.font, "IosevkaTerm Nerd Font Mono");
+    assert_eq!(
+        config.font,
+        if cfg!(windows) {
+            "Consolas"
+        } else {
+            "IosevkaTerm Nerd Font Mono"
+        }
+    );
     assert_eq!(config.font_size, 13.5);
     assert_eq!(config.opacity, 0.8);
     assert_eq!(config.padding, 8.0);
@@ -40,7 +47,7 @@ fn present_mode_defaults_to_auto_and_rejects_unknown_modes() {
 
 #[test]
 fn system_title_bar_is_opt_in_and_round_trips() {
-    assert!(!config("").window_decorations);
+    assert_eq!(config("").window_decorations, cfg!(windows));
     let enabled = set("", "window_decorations", "on");
     assert!(config(&enabled).window_decorations);
     let disabled = set(&enabled, "window_decorations", "off");

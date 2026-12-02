@@ -859,6 +859,198 @@ fn scrollback_shows_thumb_and_failed_block_ticks() {
     );
 }
 
+fn command_frame(command: &str, pane: koral::frame::PaneLayout) -> Frame {
+    let term = Term::new(
+        Config::default(),
+        &TermSize::new(pane.columns(), pane.lines()),
+        VoidListener,
+    );
+    let mut session = Session::new(term);
+    let now = Instant::now();
+    session.feed(
+        format!("\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\{command}\r\n\x1b]133;C\x1b\\out\r\n")
+            .as_bytes(),
+        now,
+    );
+    session.feed(
+        b"\x1b]133;D;7\x1b\\",
+        now + std::time::Duration::from_secs(1),
+    );
+    let rows = rows(&session.term, &session.blocks);
+    let mut frame = Frame::default();
+    draw_terminal_in(
+        &mut frame,
+        &session.term,
+        &session.blocks,
+        &rows,
+        0,
+        CursorView {
+            focused: true,
+            visible: true,
+        },
+        pane,
+        Coverage::default(),
+        &Theme::default(),
+    );
+    frame
+}
+
+#[test]
+fn wrapped_command_keeps_failure_marker_without_overlapping_status_text() {
+    let pane = layout().pane();
+    let command = "x".repeat(pane.columns() + 10);
+    let frame = command_frame(&command, pane);
+    assert!(
+        frame
+            .lines
+            .iter()
+            .any(|line| line.spans.iter().any(|span| span.text == "▾"))
+    );
+    assert!(
+        !frame
+            .lines
+            .iter()
+            .any(|line| line.small && line.spans.iter().any(|span| span.text.contains("✗ 7")))
+    );
+    assert!(
+        frame
+            .lines
+            .iter()
+            .any(|line| !line.small && line.spans.iter().any(|span| span.text.contains("xxxx")))
+    );
+}
+
+#[test]
+fn short_command_has_status_confined_to_vacant_grid_tail() {
+    let pane = layout().pane();
+    let frame = command_frame("ok", pane);
+    let status = frame
+        .lines
+        .iter()
+        .find(|line| line.small && line.spans.iter().any(|span| span.text.contains("✗ 7")))
+        .expect("short command status");
+    let [x, _, width, _] = status.clip.expect("status clip");
+    assert!(x >= pane.grid_x() + 5.0 * pane.cell.width);
+    assert!(x + width <= pane.grid_x() + pane.columns() as f32 * pane.cell.width);
+}
+
+#[test]
+fn wide_final_cell_does_not_get_overpainted_by_status() {
+    let pane = layout().pane();
+    let command = format!("{}日", "x".repeat(pane.columns() - 4));
+    let frame = command_frame(&command, pane);
+    assert!(
+        frame
+            .lines
+            .iter()
+            .any(|line| line.spans.iter().any(|span| span.text.contains('日')))
+    );
+    assert!(
+        !frame
+            .lines
+            .iter()
+            .any(|line| line.small && line.spans.iter().any(|span| span.text.contains("✗ 7")))
+    );
+}
+
+#[test]
+fn minimap_never_intercepts_last_terminal_column() {
+    for scale in [1.0, 1.5, 2.0] {
+        for padding in [0.0, 8.0] {
+            let view = koral::frame::Layout {
+                scale,
+                padding,
+                ..layout()
+            };
+            let pane = koral::frame::PaneLayout::from_rect(
+                koral::tabs::Rect {
+                    x: 57.0,
+                    y: 38.0,
+                    width: 400.0,
+                    height: 200.0,
+                },
+                view,
+            );
+            let term = Term::new(
+                Config::default(),
+                &TermSize::new(pane.columns(), pane.lines()),
+                VoidListener,
+            );
+            let mut session = Session::new(term);
+            session.feed(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07ok\r\n\x1b]133;C\x07done\r\n\x1b]133;D;0\x07",
+                Instant::now(),
+            );
+            let rows = rows(&session.term, &session.blocks);
+            let mut frame = Frame::default();
+            koral::frame::draw_block_minimap(
+                &mut frame,
+                &session.blocks,
+                &rows,
+                pane,
+                &Theme::default(),
+            );
+            let right = pane.grid_x() + pane.columns() as f32 * pane.cell.width;
+            assert!(!frame.quads.is_empty());
+            assert!(
+                frame
+                    .quads
+                    .iter()
+                    .all(|quad| quad.x >= right && quad.x + quad.width <= pane.x + pane.width)
+            );
+            let track = frame.quads[0];
+            let hit =
+                |x| koral::frame::minimap_target(&rows, &session.blocks, pane, x, track.y + 1.0);
+            assert_eq!(hit(right - 0.5), None);
+            assert!(hit(track.x + track.width / 2.0).is_some());
+        }
+    }
+}
+
+#[test]
+fn consent_banner_excludes_underlying_text_and_top_layer_graphics() {
+    let view = picture_layout();
+    let mut frame = picture_frame(200, 200, "c=10,r=8,z=1,C=1,q=2", view);
+    let theme = Theme::default();
+    let y = view.strip();
+    let bottom = y + view.cell.height + 10.0 * view.scale;
+    let line = |y: f32, text: &str| koral::render::TextLine {
+        x: 40.0,
+        y,
+        small: false,
+        spans: vec![koral::render::Span::plain(
+            text.to_string(),
+            theme.foreground,
+        )],
+        clip: None,
+    };
+    frame.lines.push(line(y + 1.0, "under permission"));
+    frame.lines.push(line(bottom + 5.0, "outside permission"));
+    frame.clip.count = 2;
+    koral::frame::draw_consent(&mut frame, "Allow notification?", view, &theme);
+    assert_eq!(frame.clip.count, 1);
+    assert!(!frame.lines.iter().any(|line| {
+        line.spans
+            .iter()
+            .any(|span| span.text.contains("under permission"))
+    }));
+    assert!(frame.lines.iter().any(|line| {
+        line.spans
+            .iter()
+            .any(|span| span.text.contains("outside permission"))
+    }));
+    assert!(frame.lines.iter().any(|line| {
+        line.spans
+            .iter()
+            .any(|span| span.text.contains("Allow notification?"))
+    }));
+    assert!(!frame.pictures.list.is_empty());
+    for picture in &frame.pictures.list {
+        let [_, top, _, height] = picture.clip.expect("picture clip");
+        assert!(top >= bottom || top + height <= y);
+    }
+}
+
 #[test]
 fn a_glyph_missing_from_the_primary_face_splits_so_following_text_stays_aligned() {
     let term = Term::new(Config::default(), &TermSize::new(20, 5), VoidListener);

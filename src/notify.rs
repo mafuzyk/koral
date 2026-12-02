@@ -1,9 +1,13 @@
+#[cfg(not(windows))]
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::config::PermissionPolicy;
 
 const SPACING: Duration = Duration::from_secs(2);
+const CLIPBOARD_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
+const NOTICE_CONFIRM_WINDOW: Duration = Duration::from_secs(15);
+const NOTICE_MAX_AGE: Duration = Duration::from_secs(60);
 pub const TITLE_LIMIT: usize = 256;
 pub const BODY_LIMIT: usize = 1024;
 
@@ -108,6 +112,7 @@ pub struct Notifier {
     pending: Option<Pending>,
     ready: Vec<Pending>,
     asked_at: Option<Instant>,
+    notice_visible_at: Option<Instant>,
     queued_notice: Option<(Notice, Instant)>,
     last_delivered_at: Option<Instant>,
 }
@@ -155,6 +160,7 @@ impl Notifier {
             if matches!(self.pending, Some(Pending::Notice(_))) {
                 self.pending = None;
                 self.asked_at = None;
+                self.notice_visible_at = None;
             }
             self.ready
                 .retain(|pending| !matches!(pending, Pending::Notice(_)));
@@ -203,14 +209,20 @@ impl Notifier {
     }
 
     pub fn notify(&mut self, notice: Notice, now: Instant) -> Decision {
+        self.notify_with_focus(notice, now, true)
+    }
+
+    /// A background notification cannot expect the operator to see an
+    /// in-window permission prompt. Preserve a bounded request until focus.
+    pub fn notify_with_focus(&mut self, notice: Notice, now: Instant, focused: bool) -> Decision {
         let notice = Notice {
             title: clean(&notice.title, TITLE_LIMIT),
             body: clean(&notice.body, BODY_LIMIT),
         };
-        self.request(Pending::Notice(notice), now)
+        self.request(Pending::Notice(notice), now, focused)
     }
 
-    fn request(&mut self, request: Pending, now: Instant) -> Decision {
+    fn request(&mut self, request: Pending, now: Instant, focused: bool) -> Decision {
         if self.pending.is_some() {
             return Decision::Denied;
         }
@@ -219,6 +231,7 @@ impl Notifier {
             PermissionPolicy::Ask => {
                 self.pending = Some(request);
                 self.asked_at = Some(now);
+                self.notice_visible_at = focused.then_some(now);
                 Decision::Confirm
             }
             PermissionPolicy::Allow => {
@@ -244,14 +257,37 @@ impl Notifier {
     }
 
     pub fn confirmation_due(&self) -> Option<Instant> {
-        self.asked_at.map(|at| at + Duration::from_secs(3))
+        let at = self.asked_at?;
+        Some(match self.pending.as_ref()? {
+            Pending::Clipboard(_) => at + CLIPBOARD_CONFIRM_WINDOW,
+            Pending::Notice(_) => {
+                let cap = at + NOTICE_MAX_AGE;
+                self.notice_visible_at
+                    .map_or(cap, |visible| cap.min(visible + NOTICE_CONFIRM_WINDOW))
+            }
+        })
+    }
+
+    /// Start the notice's visible confirmation window only on the first
+    /// focus gain. Subsequent focus changes cannot extend either deadline.
+    pub fn notice_focus_gained(&mut self, now: Instant) {
+        if !matches!(self.pending, Some(Pending::Notice(_))) {
+            return;
+        }
+        if self.confirmation_due().is_some_and(|due| now >= due) {
+            self.cancel();
+        } else if self.notice_visible_at.is_none() {
+            self.notice_visible_at = Some(now);
+        }
     }
 
     pub fn confirm(&mut self, now: Instant) -> Option<Decision> {
-        let at = self.asked_at.take()?;
-        if now.duration_since(at) >= Duration::from_secs(3) {
-            self.pending = None;
-            return Some(Decision::Denied);
+        let due = self.confirmation_due()?;
+        if now >= due {
+            return self.cancel();
+        }
+        if matches!(self.pending, Some(Pending::Notice(_))) && self.notice_visible_at.is_none() {
+            return None;
         }
         self.accept_pending(now)
     }
@@ -259,12 +295,14 @@ impl Notifier {
     pub fn cancel(&mut self) -> Option<Decision> {
         self.pending.take()?;
         self.asked_at = None;
+        self.notice_visible_at = None;
         Some(Decision::Denied)
     }
 
     fn accept_pending(&mut self, now: Instant) -> Option<Decision> {
         let request = self.pending.take()?;
         self.asked_at = None;
+        self.notice_visible_at = None;
         if let Pending::Notice(notice) = request {
             let due = self.notice_due(now);
             self.queued_notice = Some((notice, due));
@@ -311,6 +349,7 @@ impl Default for Notifier {
             pending: None,
             ready: Vec::new(),
             asked_at: None,
+            notice_visible_at: None,
             queued_notice: None,
             last_delivered_at: None,
         }
@@ -324,7 +363,8 @@ pub fn clean(text: &str, limit: usize) -> String {
         .collect()
 }
 
-pub fn show(notice: &Notice) {
+#[cfg(not(windows))]
+pub fn show(_window: &winit::window::Window, notice: &Notice) {
     let title = if notice.title.is_empty() {
         "koral"
     } else {
@@ -341,5 +381,99 @@ pub fn show(notice: &Notice) {
         .spawn();
     if let Ok(mut child) = spawned {
         std::thread::spawn(move || child.wait());
+    }
+}
+
+#[cfg(windows)]
+fn native_icon(
+    window: &winit::window::Window,
+) -> Option<windows_sys::Win32::UI::Shell::NOTIFYICONDATAW> {
+    use windows_sys::Win32::UI::Shell::NOTIFYICONDATAW;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    Some(NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: handle.hwnd.get() as _,
+        uID: 1,
+        ..Default::default()
+    })
+}
+
+#[cfg(windows)]
+fn copy_wide(text: &str, target: &mut [u16]) {
+    let mut written = 0;
+    for ch in text.chars().filter(|ch| !ch.is_control()) {
+        let mut buf = [0; 2];
+        let encoded = ch.encode_utf16(&mut buf);
+        if written + encoded.len() >= target.len() {
+            break;
+        }
+        target[written..written + encoded.len()].copy_from_slice(encoded);
+        written += encoded.len();
+    }
+    target[written..].fill(0);
+}
+
+/// Native desktop notification. Windows controls the notification's display
+/// and suppression policies. No shell invocation or executable interpolation.
+#[cfg(windows)]
+pub fn show(window: &winit::window::Window, notice: &Notice) {
+    use windows_sys::Win32::UI::Shell::{
+        NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_MODIFY,
+        Shell_NotifyIconW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWLP_HINSTANCE, GetWindowLongPtrW, IDI_APPLICATION, LoadIconW,
+    };
+    let Some(mut data) = native_icon(window) else {
+        return;
+    };
+    data.uFlags = NIF_ICON | NIF_TIP;
+    // The resource is shared by both Windows executables. LoadIconW returns
+    // a shared system-managed handle; do not destroy it with the tray entry.
+    data.hIcon = unsafe {
+        let instance = GetWindowLongPtrW(data.hWnd, GWLP_HINSTANCE)
+            as windows_sys::Win32::Foundation::HINSTANCE;
+        let icon = if instance.is_null() {
+            std::ptr::null_mut()
+        } else {
+            LoadIconW(instance, 101usize as *const u16)
+        };
+        if icon.is_null() {
+            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+        } else {
+            icon
+        }
+    };
+    copy_wide("Koral", &mut data.szTip);
+    // An existing icon survives subsequent notices. It is removed at exit.
+    unsafe {
+        Shell_NotifyIconW(NIM_ADD, &data);
+    }
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+    copy_wide(
+        if notice.title.is_empty() {
+            "Koral"
+        } else {
+            &notice.title
+        },
+        &mut data.szInfoTitle,
+    );
+    copy_wide(&notice.body, &mut data.szInfo);
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0 {
+        window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+    }
+}
+
+#[cfg(windows)]
+pub fn clear(window: &winit::window::Window) {
+    use windows_sys::Win32::UI::Shell::{NIM_DELETE, Shell_NotifyIconW};
+    if let Some(data) = native_icon(window) {
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &data);
+        }
     }
 }

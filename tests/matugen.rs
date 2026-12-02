@@ -38,6 +38,7 @@ fn quotes_in_a_path_stay_inside_the_toml_string() {
 }
 
 #[test]
+#[cfg(unix)]
 fn only_an_executable_matugen_on_the_path_counts() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -55,6 +56,13 @@ fn only_an_executable_matugen_on_the_path_counts() {
     std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
     assert!(on_path(path));
     assert!(!on_path(None));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_reports_matugen_unavailable() {
+    assert!(!on_path(std::env::var_os("PATH").as_deref()));
+    assert!(koral::matugen::install().unwrap_err().contains("Linux"));
 }
 
 #[test]

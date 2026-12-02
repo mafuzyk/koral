@@ -14,20 +14,21 @@ pub fn search_dirs() -> Vec<PathBuf> {
     {
         dirs.push(PathBuf::from(dir));
     }
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        dirs.push(PathBuf::from(home).join(".terminfo"));
+    if let Some(home) = crate::platform::user_home() {
+        dirs.push(home.join(".terminfo"));
     }
     if let Some(list) = std::env::var_os("TERMINFO_DIRS") {
         for entry in std::env::split_paths(&list) {
             if entry.as_os_str().is_empty() {
-                dirs.push(PathBuf::from("/usr/share/terminfo"));
+                if cfg!(unix) {
+                    dirs.push(PathBuf::from("/usr/share/terminfo"));
+                }
             } else {
                 dirs.push(entry);
             }
         }
     }
+    #[cfg(unix)]
     for system in ["/usr/share/terminfo", "/etc/terminfo", "/lib/terminfo"] {
         let path = PathBuf::from(system);
         if !dirs.contains(&path) {
@@ -49,10 +50,8 @@ pub fn resolve(dirs: &[PathBuf]) -> &'static str {
 
 /// Compiles [`SOURCE`] into `~/.terminfo` using `tic`.
 pub fn install() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME")
-        .filter(|val| !val.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| "HOME is not set".to_string())?;
+    let home =
+        crate::platform::user_home().ok_or_else(|| "user home directory is not set".to_string())?;
     let target = home.join(".terminfo");
     fs::create_dir_all(&target)
         .map_err(|err| format!("cannot create {}: {err}", target.display()))?;

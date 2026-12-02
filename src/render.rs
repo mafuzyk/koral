@@ -1,7 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use alacritty_terminal::vte::ansi::Rgb;
@@ -458,6 +458,204 @@ fn choose_present_mode(
     }
 }
 
+struct OpenedGraphics {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    present_modes: Vec<wgpu::PresentMode>,
+}
+
+#[derive(Debug)]
+enum GraphicsInitError {
+    Retryable(String),
+    Fatal(String),
+}
+
+impl From<String> for GraphicsInitError {
+    fn from(message: String) -> Self {
+        Self::Retryable(message)
+    }
+}
+
+impl From<&str> for GraphicsInitError {
+    fn from(message: &str) -> Self {
+        Self::Retryable(message.into())
+    }
+}
+
+impl std::fmt::Display for GraphicsInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retryable(message) | Self::Fatal(message) => f.write_str(message),
+        }
+    }
+}
+
+// Koral's clear colour is unpremultiplied. An opaque surface cannot composite
+// transparency, so retain the original RGB rather than darkening it.
+fn surface_clear(clear: [f32; 4], alpha_mode: wgpu::CompositeAlphaMode) -> wgpu::Color {
+    let [r, g, b, a] = clear;
+    let a = if alpha_mode == wgpu::CompositeAlphaMode::Opaque {
+        1.0
+    } else {
+        a
+    };
+    let (r, g, b, a) = (f64::from(r), f64::from(g), f64::from(b), f64::from(a));
+    wgpu::Color {
+        r: r * a,
+        g: g * a,
+        b: b * a,
+        a,
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphicsAttempt {
+    Primary,
+    Dx12Hwnd,
+    Automatic,
+}
+
+#[cfg(windows)]
+fn graphics_attempts(explicit_backend: bool, explicit_presentation: bool) -> Vec<GraphicsAttempt> {
+    let mut attempts = vec![GraphicsAttempt::Primary];
+    if !explicit_backend {
+        if !explicit_presentation {
+            attempts.push(GraphicsAttempt::Dx12Hwnd);
+        }
+        attempts.push(GraphicsAttempt::Automatic);
+    }
+    attempts
+}
+
+async fn open_graphics(
+    instance: &wgpu::Instance,
+    window: Arc<Window>,
+    require_hardware: bool,
+    present_mode: crate::config::PresentModePolicy,
+) -> Result<OpenedGraphics, GraphicsInitError> {
+    let size = window.inner_size();
+    let surface = instance
+        .create_surface(window)
+        .map_err(|e| format!("create surface: {e}"))?;
+    crate::lag::startup("surface_created");
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("no compatible adapter: {e}"))?;
+    if require_hardware && adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        return Err("DX12 selected a software adapter".into());
+    }
+    crate::lag::startup("adapter_ready");
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor::default())
+        .await
+        .map_err(|e| format!("request device: {e}"))?;
+    // wgpu reports device loss through a callback, not error scopes. Keep
+    // this state local to the candidate so failed attempts cannot poison a
+    // replacement device. Do not call GPU APIs or block on GPU work here.
+    let device_loss = Arc::new(Mutex::new(None));
+    let observed_loss = device_loss.clone();
+    device.set_device_lost_callback(move |reason, message| {
+        let mut loss = observed_loss.lock().unwrap_or_else(|e| e.into_inner());
+        *loss = Some(format!("{reason:?}: {message}"));
+    });
+    crate::lag::startup("device_ready");
+    let capabilities = surface.get_capabilities(&adapter);
+    if capabilities.formats.is_empty()
+        || capabilities.alpha_modes.is_empty()
+        || !capabilities
+            .present_modes
+            .contains(&wgpu::PresentMode::Fifo)
+        || !capabilities
+            .usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+    {
+        return Err("surface has no compatible render configuration".into());
+    }
+    let present_modes = capabilities.present_modes.clone();
+    let format = surface_format(&capabilities.formats);
+    let alpha_mode = [
+        wgpu::CompositeAlphaMode::PreMultiplied,
+        wgpu::CompositeAlphaMode::PostMultiplied,
+    ]
+    .into_iter()
+    .find(|mode| capabilities.alpha_modes.contains(mode))
+    .unwrap_or(capabilities.alpha_modes[0]);
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: size.width.max(1),
+        height: size.height.max(1),
+        present_mode: choose_present_mode(present_mode, &capabilities.present_modes),
+        alpha_mode,
+        view_formats: vec![],
+        desired_maximum_frame_latency: 2,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+    };
+    // configure is not a Result in wgpu. Catch its reported errors in
+    // scopes so a failed swapchain can participate in fallback, too.
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    surface.configure(&device, &config);
+    let errors = [
+        validation.pop().await,
+        memory.pop().await,
+        internal.pop().await,
+    ];
+    let out_of_memory = errors
+        .iter()
+        .flatten()
+        .any(|e| matches!(e, wgpu::Error::OutOfMemory { .. }));
+    let errors: Vec<_> = errors
+        .into_iter()
+        .flatten()
+        .map(|e| e.to_string())
+        .collect();
+    // Do not retry other drivers after a reported resource exhaustion.
+    if out_of_memory {
+        return Err(GraphicsInitError::Fatal(format!(
+            "configure surface: {}",
+            errors.join("; ")
+        )));
+    }
+    let polled = device.poll(wgpu::PollType::Poll);
+    if let Some(loss) = device_loss.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Err(format!("device lost during surface initialization: {loss}").into());
+    }
+    polled.map_err(|e| format!("poll initialized device: {e}"))?;
+    if !errors.is_empty() {
+        return Err(format!("configure surface: {}", errors.join("; ")).into());
+    }
+    crate::lag::startup("surface_configured");
+    if std::env::var_os("KORAL_PRESENT_LOG").is_some() {
+        let info = adapter.get_info();
+        eprintln!(
+            "present: adapter={:?} type={:?} backend={:?} requested={present_mode:?} supported={:?} selected={:?} alpha={:?} format={:?}",
+            info.name,
+            info.device_type,
+            info.backend,
+            capabilities.present_modes,
+            config.present_mode,
+            config.alpha_mode,
+            config.format,
+        );
+    }
+    Ok(OpenedGraphics {
+        surface,
+        device,
+        queue,
+        config,
+        present_modes,
+    })
+}
+
 impl Renderer {
     pub async fn new(
         window: Arc<Window>,
@@ -466,61 +664,83 @@ impl Renderer {
         points: f32,
         mut font_system: FontSystem,
         present_mode: crate::config::PresentModePolicy,
-    ) -> Self {
-        let size = window.inner_size();
+    ) -> Result<Self, String> {
         let scale = window.scale_factor() as f32;
-        let surface = instance
-            .create_surface(window.clone())
-            .expect("create surface");
-        crate::lag::startup("surface_created");
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .expect("no graphics adapter");
-        crate::lag::startup("adapter_ready");
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
-            .await
-            .expect("request device");
-        crate::lag::startup("device_ready");
-
-        let capabilities = surface.get_capabilities(&adapter);
-        let present_modes = capabilities.present_modes.clone();
-        let format = surface_format(&capabilities.formats);
-        let alpha_mode = [
-            wgpu::CompositeAlphaMode::PreMultiplied,
-            wgpu::CompositeAlphaMode::PostMultiplied,
-        ]
-        .into_iter()
-        .find(|mode| capabilities.alpha_modes.contains(mode))
-        .unwrap_or(capabilities.alpha_modes[0]);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: choose_present_mode(present_mode, &capabilities.present_modes),
-            alpha_mode,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-            color_space: wgpu::SurfaceColorSpace::Auto,
+        #[cfg(windows)]
+        let (instance, opened) = {
+            let explicit_backend = std::env::var_os("WGPU_BACKEND").is_some();
+            let explicit_presentation = std::env::var_os("WGPU_DX12_PRESENTATION_SYSTEM").is_some();
+            let mut primary = Some(instance);
+            let mut selected = None;
+            let mut errors = Vec::new();
+            for attempt in graphics_attempts(explicit_backend, explicit_presentation) {
+                let candidate = match attempt {
+                    GraphicsAttempt::Primary => primary.take().expect("one primary attempt"),
+                    GraphicsAttempt::Dx12Hwnd | GraphicsAttempt::Automatic => {
+                        crate::lag::startup("graphics_fallback");
+                        let mut descriptor = wgpu::InstanceDescriptor::new_with_display_handle(
+                            Box::new(window.clone()),
+                        );
+                        if attempt == GraphicsAttempt::Dx12Hwnd {
+                            descriptor.backends = wgpu::Backends::DX12;
+                            descriptor.backend_options.dx12.presentation_system =
+                                wgpu::Dx12SwapchainKind::DxgiFromHwnd;
+                        } else {
+                            descriptor.backend_options.dx12.presentation_system =
+                                wgpu::Dx12SwapchainKind::from_env()
+                                    .unwrap_or(wgpu::Dx12SwapchainKind::DxgiFromVisual);
+                        }
+                        wgpu::Instance::new(descriptor)
+                    }
+                };
+                let require_hardware = !explicit_backend && attempt != GraphicsAttempt::Automatic;
+                match open_graphics(&candidate, window.clone(), require_hardware, present_mode)
+                    .await
+                {
+                    Ok(opened) => {
+                        if attempt != GraphicsAttempt::Primary {
+                            let message = format!(
+                                "graphics fallback selected {attempt:?}; alpha={:?}",
+                                opened.config.alpha_mode
+                            );
+                            crate::config::log(&message);
+                            if std::env::var_os("KORAL_PRESENT_LOG").is_some() {
+                                eprintln!("{message}");
+                            }
+                        }
+                        selected = Some((candidate, opened));
+                        break;
+                    }
+                    Err(error) => {
+                        let fatal = matches!(&error, GraphicsInitError::Fatal(_));
+                        let message = format!("{attempt:?}: {error}");
+                        crate::config::log(&message);
+                        if std::env::var_os("KORAL_PRESENT_LOG").is_some() {
+                            eprintln!("graphics attempt failed: {message}");
+                        }
+                        errors.push(message);
+                        // Failed surfaces/devices and this instance are dropped
+                        // before opening the next backend/presentation system.
+                        if fatal {
+                            break;
+                        }
+                    }
+                }
+            }
+            selected.ok_or_else(|| errors.join("; "))?
         };
-        if std::env::var_os("KORAL_PRESENT_LOG").is_some() {
-            let info = adapter.get_info();
-            eprintln!(
-                "present: adapter={:?} type={:?} backend={:?} requested={present_mode:?} supported={:?} selected={:?}",
-                info.name,
-                info.device_type,
-                info.backend,
-                capabilities.present_modes,
-                config.present_mode,
-            );
-        }
-        surface.configure(&device, &config);
-        crate::lag::startup("surface_configured");
+        #[cfg(not(windows))]
+        let opened = open_graphics(&instance, window.clone(), false, present_mode)
+            .await
+            .map_err(|e| e.to_string())?;
+        let OpenedGraphics {
+            surface,
+            device,
+            queue,
+            config,
+            present_modes,
+        } = opened;
+        let format = config.format;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("quads"),
@@ -598,7 +818,7 @@ impl Renderer {
         let coverage = fonts::Coverage::from_face(font_system.db(), &face);
         let cell = measure(&mut font_system, &face, points, scale);
 
-        Self {
+        Ok(Self {
             config,
             pipeline,
             picture_pipeline,
@@ -628,7 +848,7 @@ impl Renderer {
             device,
             instance,
             window,
-        }
+        })
     }
 
     pub fn cell(&self) -> Cell {
@@ -959,8 +1179,6 @@ impl Renderer {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
-            let [r, g, b, a] = clear;
-            let (r, g, b, a) = (f64::from(r), f64::from(g), f64::from(b), f64::from(a));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -968,12 +1186,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: r * a,
-                            g: g * a,
-                            b: b * a,
-                            a,
-                        }),
+                        load: wgpu::LoadOp::Clear(surface_clear(clear, self.config.alpha_mode)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1206,6 +1419,22 @@ mod present_mode_tests {
     use wgpu::PresentMode as Mode;
 
     #[test]
+    fn opaque_clear_preserves_background_without_dimmed_rgb() {
+        use wgpu::CompositeAlphaMode::{Opaque, PreMultiplied};
+        let clear = [0.5, 0.25, 0.75, 0.5];
+        let opaque = super::surface_clear(clear, Opaque);
+        let transparent = super::surface_clear(clear, PreMultiplied);
+        assert_eq!(
+            [opaque.r, opaque.g, opaque.b, opaque.a],
+            [0.5, 0.25, 0.75, 1.0]
+        );
+        assert_eq!(
+            [transparent.r, transparent.g, transparent.b, transparent.a],
+            [0.25, 0.125, 0.375, 0.5]
+        );
+    }
+
+    #[test]
     fn auto_stays_fifo_and_explicit_modes_require_support() {
         let all = [Mode::Fifo, Mode::Mailbox, Mode::Immediate];
         assert_eq!(choose_present_mode(Policy::Auto, &all), Mode::Fifo);
@@ -1232,5 +1461,18 @@ mod present_mode_tests {
             assert_eq!(choose_present_mode(policy, &without), Mode::Fifo);
             assert_eq!(choose_present_mode(policy, &[]), Mode::Fifo);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_graphics_fallback_preserves_explicit_overrides() {
+        use super::{GraphicsAttempt::*, graphics_attempts};
+        assert_eq!(
+            graphics_attempts(false, false),
+            [Primary, Dx12Hwnd, Automatic]
+        );
+        assert_eq!(graphics_attempts(false, true), [Primary, Automatic]);
+        assert_eq!(graphics_attempts(true, false), [Primary]);
+        assert_eq!(graphics_attempts(true, true), [Primary]);
     }
 }

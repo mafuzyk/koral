@@ -41,6 +41,11 @@ pub struct Options {
     /// - When `false`: Arguments will be passed raw without additional escaping.
     #[cfg(target_os = "windows")]
     pub escape_args: bool,
+
+    /// Explicit directory containing Koral's pinned Microsoft ConPTY runtime.
+    /// None uses the in-box Windows console. Never search the working directory or PATH.
+    #[cfg(target_os = "windows")]
+    pub conpty_runtime: Option<PathBuf>,
 }
 
 /// Shell options.

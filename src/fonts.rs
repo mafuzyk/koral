@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Command;
 
 use glyphon::{Buffer, FontSystem, Metrics, Shaping, fontdb};
@@ -72,12 +73,7 @@ impl Coverage {
 }
 
 pub fn cache_path() -> Option<PathBuf> {
-    let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
-    Some(
-        cache
-            .or_else(|| Some(crate::config::home()?.join(".cache")))?
-            .join("koral/fonts"),
-    )
+    Some(crate::platform::cache_root()?.join("fonts"))
 }
 
 pub fn files_text(family: &str, files: &[PathBuf]) -> String {
@@ -294,52 +290,79 @@ pub fn quick(cache: &Path, face: &Face) -> Option<FontSystem> {
 
 /// The same files found through fontconfig, whose cache answers with no list of ours.
 pub fn listed(face: &Face) -> Option<FontSystem> {
-    let output = Command::new("fc-list")
-        .args(["--format=%{file}|%{weight}|%{slant}\\n", "--", &face.family])
-        .output()
-        .ok()?;
-    load(
-        listed_files(&String::from_utf8_lossy(&output.stdout), face),
-        face,
-    )
+    #[cfg(windows)]
+    {
+        let fonts = FontSystem::new();
+        let found = fonts
+            .db()
+            .faces()
+            .any(|info| named(info, &face.family) && fixed_width(fonts.db(), info.id));
+        found.then_some(fonts)
+    }
+    #[cfg(not(windows))]
+    {
+        let output = Command::new("fc-list")
+            .args(["--format=%{file}|%{weight}|%{slant}\\n", "--", &face.family])
+            .output()
+            .ok()?;
+        load(
+            listed_files(&String::from_utf8_lossy(&output.stdout), face),
+            face,
+        )
+    }
 }
 
 /// A small initial font database for the highest-priority icon fallback.
 /// If fontconfig cannot identify and load that family, keep the full startup path.
 pub fn listed_fallback(face: &Face) -> Option<FontSystem> {
-    let output = Command::new("fc-list")
-        .arg("--format=%{family[0]}|%{file}\n")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    #[cfg(windows)]
+    {
+        // Cold Windows font enumeration must agree with the full DB. A
+        // hard-coded Consolas shortcut caused a visible font/layout swap.
+        let fonts = FontSystem::new();
+        let fallback = usable(face, fonts.db());
+        let found = fonts
+            .db()
+            .faces()
+            .any(|info| named(info, &fallback.family) && fixed_width(fonts.db(), info.id));
+        found.then_some(fonts)
     }
-    let output = std::str::from_utf8(&output.stdout).ok()?;
-    let entries: Vec<_> = output
-        .lines()
-        .filter_map(|line| line.split_once('|'))
-        .collect();
-    let family = entries
-        .iter()
-        .map(|(family, _)| *family)
-        .filter(|family| family.contains("Nerd Font Mono"))
-        .min()?;
-    let mut files: Vec<_> = entries
-        .iter()
-        .filter(|(name, _)| *name == family)
-        .map(|(_, file)| PathBuf::from(file))
-        .collect();
-    files.sort_unstable();
-    files.dedup();
-    let candidate = Face {
-        family: family.to_owned(),
-        ..face.clone()
-    };
-    let fonts = load(files, &candidate)?;
-    monospaced(fonts.db())
-        .iter()
-        .any(|name| name == family)
-        .then_some(fonts)
+    #[cfg(not(windows))]
+    {
+        let output = Command::new("fc-list")
+            .arg("--format=%{family[0]}|%{file}\n")
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let output = std::str::from_utf8(&output.stdout).ok()?;
+        let entries: Vec<_> = output
+            .lines()
+            .filter_map(|line| line.split_once('|'))
+            .collect();
+        let family = entries
+            .iter()
+            .map(|(family, _)| *family)
+            .filter(|family| family.contains("Nerd Font Mono"))
+            .min()?;
+        let mut files: Vec<_> = entries
+            .iter()
+            .filter(|(name, _)| *name == family)
+            .map(|(_, file)| PathBuf::from(file))
+            .collect();
+        files.sort_unstable();
+        files.dedup();
+        let candidate = Face {
+            family: family.to_owned(),
+            ..face.clone()
+        };
+        let fonts = load(files, &candidate)?;
+        monospaced(fonts.db())
+            .iter()
+            .any(|name| name == family)
+            .then_some(fonts)
+    }
 }
 
 fn load(files: Vec<PathBuf>, face: &Face) -> Option<FontSystem> {

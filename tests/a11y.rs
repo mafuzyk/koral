@@ -17,8 +17,19 @@ fn build_tree_exposes_window_terminal_and_visible_lines() {
     assert_eq!(update.nodes[1].1.role(), Role::Terminal);
     assert_eq!(update.nodes[1].1.label(), Some("bash"));
     assert_eq!(update.nodes[2].1.role(), Role::TextRun);
-    assert_eq!(update.nodes[2].1.value(), Some("$ echo hi"));
+    assert_eq!(update.nodes[2].1.value(), Some("$ echo hi\n"));
+    assert_eq!(update.nodes[2].1.character_lengths(), &[1; 10]);
     assert_eq!(update.nodes[3].1.value(), Some("hi"));
+}
+
+#[test]
+fn text_runs_supply_utf8_lengths_and_word_boundaries() {
+    let update = build_tree("koral", "shell", &["é 界".into(), "👋".into()], true);
+    let first = &update.nodes[2].1;
+    assert_eq!(first.value(), Some("é 界\n"));
+    assert_eq!(first.character_lengths(), &[2, 1, 3, 1]);
+    assert_eq!(first.word_starts(), &[0, 2]);
+    assert_eq!(update.nodes[3].1.character_lengths(), &[4]);
 }
 
 #[test]

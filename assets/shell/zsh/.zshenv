@@ -14,9 +14,9 @@ fi
 if [[ -o interactive && -z "${KORAL_SHELL_INTEGRATION:-}" ]]; then
     export KORAL_SHELL_INTEGRATION=1
 
-    __koral_osc7_path() {
+    __koral_urlencode() {
         emulate -L zsh
-        local LC_ALL=C p="$PWD" out="" i ch hex
+        local LC_ALL=C p="$1" out="" i ch hex
         for ((i = 1; i <= ${#p}; i++)); do
             ch="${p[i]}"
             case "$ch" in
@@ -33,7 +33,7 @@ if [[ -o interactive && -z "${KORAL_SHELL_INTEGRATION:-}" ]]; then
             unset __koral_ran
             printf '\e]133;D;%d\a' "$last_status"
         fi
-        printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$(__koral_osc7_path)"
+        printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$(__koral_urlencode "$PWD")"
         printf '\e]133;A\a'
         if [[ "${PS1:-}" != *"133;B"* ]]; then
             PS1="${PS1:-}%{\e]133;B\a%}"
@@ -42,6 +42,14 @@ if [[ -o interactive && -z "${KORAL_SHELL_INTEGRATION:-}" ]]; then
 
     __koral_preexec() {
         __koral_ran=1
+        local encoded
+        if (( ${#1} <= 16000 )); then
+            encoded=$(__koral_urlencode "$1")
+            if (( ${#encoded} <= 60000 )); then
+                printf '\e]133;C;cmdline_url=%s\a' "$encoded"
+                return
+            fi
+        fi
         printf '\e]133;C\a'
     }
 

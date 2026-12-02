@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Command;
 
 use alacritty_terminal::event::EventListener;
@@ -177,20 +178,31 @@ fn local_path<L: EventListener>(
         return None;
     }
     let candidate: String = chars.iter().map(|(_, ch)| *ch).collect();
-    let resolved = if candidate.starts_with('/') {
+    let resolved = if Path::new(&candidate).is_absolute() {
         PathBuf::from(&candidate)
     } else if let Some(rest) = candidate.strip_prefix("~/") {
         Path::new(home?).join(rest)
-    } else if candidate.contains('/') {
+    } else if candidate.contains('/') || (cfg!(windows) && candidate.contains('\\')) {
         Path::new(cwd?).join(&candidate)
     } else {
         return None;
     };
-    if !resolved.exists() {
+    #[cfg(windows)]
+    let remote = crate::platform::windows::file_path_kind(&resolved)?;
+    #[cfg(not(windows))]
+    let remote = false;
+    // Never probe an arbitrary remote share just because output was hovered.
+    if !remote && !resolved.exists() {
         return None;
     }
+    #[cfg(not(windows))]
     let target = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    #[cfg(windows)]
+    let target = resolved;
     Some(Link {
+        #[cfg(windows)]
+        uri: crate::platform::windows::file_uri(&target)?,
+        #[cfg(not(windows))]
         uri: format!("file://{}", target.display()),
         range: start..=path_end,
     })
@@ -208,6 +220,16 @@ pub fn open(uri: &str) {
     if !allowed(uri) {
         return;
     }
+    #[cfg(windows)]
+    {
+        let uri = uri.to_owned();
+        std::thread::spawn(move || {
+            if let Err(error) = crate::platform::windows::open_uri(&uri) {
+                crate::config::log(&format!("cannot open URI: {error}"));
+            }
+        });
+    }
+    #[cfg(not(windows))]
     if let Ok(mut child) = Command::new("xdg-open").arg(uri).spawn() {
         std::thread::spawn(move || child.wait());
     }

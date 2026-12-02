@@ -1,12 +1,13 @@
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::index::{Column, Direction, Point, Side};
 use alacritty_terminal::selection::Selection;
 use alacritty_terminal::term::{ClipboardType, TermMode};
-use arboard::{Clipboard, GetExtLinux, LinuxClipboardKind, SetExtLinux};
 use koral::blink::Blink;
 use koral::blocks::Activity;
 use koral::config::{self, Args, Config, Launch, TabBarMode, USAGE};
@@ -20,6 +21,7 @@ use koral::lag;
 use koral::links::{self, Link};
 use koral::matugen;
 use koral::notify::{self, Decision, Notifier};
+use koral::platform::clipboard::{Clipboard, Kind as ClipboardKind};
 use koral::pty::{Geometry, Terminal, UserEvent};
 use koral::render::{Renderer, rgba};
 use koral::search::Search;
@@ -34,7 +36,9 @@ use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, W
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+#[cfg(target_os = "linux")]
 use winit::platform::wayland::WindowAttributesExtWayland;
+#[cfg(target_os = "linux")]
 use winit::platform::x11::WindowAttributesExtX11;
 use winit::window::{CursorIcon, UserAttentionType, Window, WindowId};
 
@@ -66,6 +70,34 @@ fn consent_key(key: &Key, mods: ModifiersState, repeat: bool) -> Option<Consent>
 fn report(message: &str) {
     eprintln!("koral: {message}");
     config::log(message);
+}
+
+fn fail_startup(message: &str) -> ! {
+    report(message);
+    #[cfg(windows)]
+    if env!("CARGO_BIN_NAME") == "koral-gui" {
+        use koral::platform::windows::wide;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+        };
+
+        let mut details = message.to_owned();
+        if let Some(path) = config::log_path() {
+            details.push_str(&format!("\n\nLog: {}", path.display()));
+        }
+        let text = wide(&details);
+        let title = wide("Koral could not start");
+        // SAFETY: both buffers are NUL-terminated and live until the dialog closes.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+            );
+        }
+    }
+    std::process::exit(1);
 }
 
 fn main() {
@@ -206,21 +238,29 @@ fn main() {
     };
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
-        Err(error) => {
-            report(&format!("cannot start: {error}"));
-            std::process::exit(1);
-        }
+        Err(error) => fail_startup(&format!("cannot start: {error}")),
     };
     lag::startup("event_loop");
     let proxy = event_loop.create_proxy();
     let mut app = App::new(proxy, args);
     lag::startup("app_new");
-    if let Err(error) = event_loop.run_app(&mut app) {
-        report(&format!("cannot run: {error}"));
-        std::process::exit(1);
+    let result = event_loop.run_app(&mut app);
+    let startup_error = app.startup_error.take();
+    drop(app);
+    if let Some(error) = startup_error {
+        fail_startup(&error);
+    }
+    if let Err(error) = result {
+        fail_startup(&format!("cannot run: {error}"));
     }
 }
 
+#[cfg(windows)]
+fn default_shell() -> String {
+    koral::platform::default_shell()
+}
+
+#[cfg(not(windows))]
 fn default_shell() -> String {
     let on_path = std::env::var_os("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("sharky").is_file()));
@@ -286,6 +326,7 @@ struct DiffOverlay {
 struct App {
     proxy: EventLoopProxy<UserEvent>,
     args: Args,
+    startup_error: Option<String>,
     window: Option<Arc<Window>>,
     refresh_millihertz: Option<u32>,
     term_name: Option<&'static str>,
@@ -299,9 +340,9 @@ struct App {
     fonts: Vec<String>,
     theme: Theme,
     home: Option<String>,
-    clipboard: Option<Option<Clipboard>>,
-    pending_clipboard_kind: LinuxClipboardKind,
-    pending_clipboard_image: Option<(LinuxClipboardKind, usize, usize, Vec<u8>)>,
+    clipboard: Option<Clipboard>,
+    pending_clipboard_kind: ClipboardKind,
+    pending_clipboard_image: Option<(ClipboardKind, usize, usize, Vec<u8>)>,
     mods: ModifiersState,
     cursor: (f32, f32),
     pressed: Option<u8>,
@@ -319,6 +360,7 @@ struct App {
     search: Option<Search>,
     diff_overlay: Option<DiffOverlay>,
     link: Option<(u64, Link)>,
+    input_notice: Option<(String, Instant)>,
     frame: Option<Frame>,
     a11y: Option<accesskit_winit::Adapter>,
 }
@@ -340,6 +382,7 @@ impl App {
         Self {
             proxy,
             args,
+            startup_error: None,
             window: None,
             refresh_millihertz: None,
             term_name: None,
@@ -352,9 +395,9 @@ impl App {
             source,
             settings_error: None,
             fonts: Vec::new(),
-            home: std::env::var("HOME").ok(),
+            home: koral::platform::user_home().map(|p| p.to_string_lossy().into_owned()),
             clipboard: None,
-            pending_clipboard_kind: LinuxClipboardKind::Clipboard,
+            pending_clipboard_kind: ClipboardKind::Clipboard,
             pending_clipboard_image: None,
             mods: ModifiersState::empty(),
             cursor: (0.0, 0.0),
@@ -373,6 +416,7 @@ impl App {
             search: None,
             diff_overlay: None,
             link: None,
+            input_notice: None,
             frame: None,
             a11y: None,
         }
@@ -817,7 +861,47 @@ impl App {
     fn write_active(&mut self, bytes: Vec<u8>) {
         if let Some(tab) = self.active_mut() {
             tab.scroll = 0;
-            tab.write(bytes);
+            let id = tab.id;
+            self.queue_input(id, bytes, false);
+        }
+    }
+
+    fn input_rejected(&mut self, id: u64, error: &str) {
+        self.input_notice = Some((
+            format!("Pane {id}: {error} — input not accepted"),
+            Instant::now(),
+        ));
+        self.redraw();
+    }
+
+    /// Admission is atomic; even a bracketed paste is rejected as a whole.
+    /// GUI and protocol failures are visible instead of logging synchronously.
+    fn queue_input(&mut self, id: u64, bytes: Vec<u8>, control: bool) -> bool {
+        let Some(term) = self.terminal(id) else {
+            return false;
+        };
+        let result = if control {
+            term.try_write_control(bytes)
+        } else {
+            term.try_write(bytes)
+        };
+        match result {
+            Ok(()) => {
+                if !control
+                    && self
+                        .input_notice
+                        .as_ref()
+                        .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(5))
+                {
+                    self.input_notice = None;
+                    self.redraw();
+                }
+                true
+            }
+            Err(error) => {
+                self.input_rejected(id, error);
+                false
+            }
         }
     }
 
@@ -873,8 +957,8 @@ impl App {
             Action::NextTab => self.with_tabs(Tabs::next),
             Action::PreviousTab => self.with_tabs(Tabs::previous),
             Action::SelectTab(index) => self.with_tabs(|tabs| tabs.select(index)),
-            Action::Copy => self.copy_selection(LinuxClipboardKind::Clipboard),
-            Action::Paste => self.paste(LinuxClipboardKind::Clipboard),
+            Action::Copy => self.copy_selection(ClipboardKind::Clipboard),
+            Action::Paste => self.paste(ClipboardKind::Clipboard),
             Action::PreviousPrompt => self.jump(view::previous_prompt),
             Action::NextPrompt => self.jump(view::next_prompt),
             Action::JumpLastError => self.jump_to_last_error(),
@@ -1288,21 +1372,21 @@ impl App {
                             self.write_clipboard_image(kind, width, height, bytes);
                         } else {
                             let kind = self.pending_clipboard_kind;
-                            self.pending_clipboard_kind = LinuxClipboardKind::Clipboard;
-                            if let Some(clipboard) = self.clipboard() {
-                                let _ = clipboard.set().clipboard(kind).text(text);
-                            }
+                            self.pending_clipboard_kind = ClipboardKind::Clipboard;
+                            self.write_clipboard(text, kind);
                         }
                     }
-                    if let Some(notice) = self.notices.take_ready_notice(Instant::now()) {
-                        notify::show(&notice);
+                    if let Some(notice) = self.notices.take_ready_notice(Instant::now())
+                        && let Some(window) = &self.window
+                    {
+                        notify::show(window, &notice);
                     }
                 }
             }
             Consent::Deny => {
                 self.notices.cancel();
                 self.pending_clipboard_image = None;
-                self.pending_clipboard_kind = LinuxClipboardKind::Clipboard;
+                self.pending_clipboard_kind = ClipboardKind::Clipboard;
             }
         }
         self.redraw();
@@ -1408,7 +1492,7 @@ impl App {
                 .and_then(|id| view::output_text(&session.term, &session.blocks, id))
         };
         if let Some(text) = text {
-            self.write_clipboard(text, LinuxClipboardKind::Clipboard);
+            self.write_clipboard(text, ClipboardKind::Clipboard);
         }
     }
 
@@ -1517,41 +1601,51 @@ impl App {
         self.redraw();
     }
 
-    fn clipboard(&mut self) -> Option<&mut Clipboard> {
-        self.clipboard
-            .get_or_insert_with(|| Clipboard::new().ok())
-            .as_mut()
+    fn clipboard(&mut self) -> Result<&mut Clipboard, arboard::Error> {
+        if self.clipboard.is_none() {
+            self.clipboard = Some(Clipboard::new()?);
+        }
+        Ok(self.clipboard.as_mut().expect("clipboard initialized"))
     }
 
-    /// Explicit user copies are trusted: they never consult permission policy.
-    fn write_clipboard(&mut self, text: String, kind: LinuxClipboardKind) {
-        let Some(clipboard) = self.clipboard() else {
-            return;
-        };
-        let _ = clipboard.set().clipboard(kind).text(text);
+    fn clipboard_error(&mut self, operation: &str, error: arboard::Error) {
+        self.input_notice = Some((
+            format!("Clipboard {operation} failed: {error}"),
+            Instant::now(),
+        ));
+        self.redraw();
+    }
+
+    /// Called only for explicit user copies or after program-write authorization.
+    fn write_clipboard(&mut self, text: String, kind: ClipboardKind) {
+        if let Err(error) = self.clipboard().and_then(|c| c.set_text(kind, text)) {
+            self.clipboard_error("write", error);
+        }
     }
 
     fn write_clipboard_image(
         &mut self,
-        kind: LinuxClipboardKind,
+        kind: ClipboardKind,
         width: usize,
         height: usize,
         bytes: Vec<u8>,
     ) {
-        if let Some(clipboard) = self.clipboard() {
-            let _ = clipboard.set().clipboard(kind).image(arboard::ImageData {
-                width,
-                height,
-                bytes: std::borrow::Cow::Owned(bytes),
-            });
+        if let Err(error) = self.clipboard().and_then(|clipboard| {
+            clipboard.set_image(
+                kind,
+                arboard::ImageData {
+                    width,
+                    height,
+                    bytes: std::borrow::Cow::Owned(bytes),
+                },
+            )
+        }) {
+            self.clipboard_error("image write", error);
         }
     }
 
     /// Program-driven copies (OSC 52 / OSC 5522) obey the configured policy.
-    fn store(&mut self, text: String, kind: LinuxClipboardKind) {
-        if self.clipboard().is_none() {
-            return;
-        }
+    fn store(&mut self, text: String, kind: ClipboardKind) {
         let text = match self.notices.clipboard_write(text, Instant::now()) {
             Decision::Performed => match self.notices.take_ready_text() {
                 Some(text) => text,
@@ -1565,15 +1659,10 @@ impl App {
             }
             Decision::Denied | Decision::Held => return,
         };
-        if let Some(clipboard) = self.clipboard() {
-            let _ = clipboard.set().clipboard(kind).text(text);
-        }
+        self.write_clipboard(text, kind);
     }
 
-    fn store_image(&mut self, png_bytes: &[u8], kind: LinuxClipboardKind) {
-        if self.clipboard().is_none() {
-            return;
-        }
+    fn store_image(&mut self, png_bytes: &[u8], kind: ClipboardKind) {
         let Ok((width, height, rgba)) = koral::graphics::decode_png_rgba(png_bytes) else {
             return;
         };
@@ -1600,8 +1689,8 @@ impl App {
         use koral::marks::{ClipboardLoc, ClipboardOp};
 
         let to_kind = |loc| match loc {
-            ClipboardLoc::Clipboard => LinuxClipboardKind::Clipboard,
-            ClipboardLoc::Primary => LinuxClipboardKind::Primary,
+            ClipboardLoc::Clipboard => ClipboardKind::Clipboard,
+            ClipboardLoc::Primary => ClipboardKind::Primary,
         };
         match op {
             ClipboardOp::Write { loc, mime, data } => {
@@ -1614,15 +1703,18 @@ impl App {
             }
             ClipboardOp::Read { loc, mime } => {
                 if !self.config.clipboard_read {
-                    if let Some(tab) = self.terminal(id) {
-                        tab.write(b"\x1b]5522;type=read:status=EACCES\x1b\\".to_vec());
-                    }
+                    self.queue_input(
+                        id,
+                        b"\x1b]5522;type=read:status=EACCES\x1b\\".to_vec(),
+                        true,
+                    );
                     return;
                 }
                 let kind = to_kind(loc);
                 let payload = if mime == "image/png" {
                     self.clipboard()
-                        .and_then(|c| c.get().clipboard(kind).image().ok())
+                        .ok()
+                        .and_then(|c| c.image(kind).ok())
                         .and_then(|img| {
                             koral::graphics::encode_png_rgba(
                                 img.width as u32,
@@ -1633,25 +1725,36 @@ impl App {
                         })
                 } else {
                     self.clipboard()
-                        .and_then(|c| c.get().clipboard(kind).text().ok())
+                        .ok()
+                        .and_then(|c| c.text(kind).ok())
                         .map(String::into_bytes)
                 };
-                if let Some(tab) = self.terminal(id) {
+                if self.terminal(id).is_some() {
                     if let Some(bytes) = payload {
                         let b64 = STANDARD.encode(&bytes);
                         let reply = format!(
                             "\x1b]5522;type=read:status=OK\x1b\\\x1b]5522;type=rdata:mime={mime};{b64}\x1b\\\x1b]5522;type=read:status=DONE\x1b\\"
                         );
-                        tab.write(reply.into_bytes());
+                        if !self.queue_input(id, reply.into_bytes(), true) {
+                            self.queue_input(
+                                id,
+                                b"\x1b]5522;type=read:status=EBUSY\x1b\\".to_vec(),
+                                true,
+                            );
+                        }
                     } else {
-                        tab.write(b"\x1b]5522;type=read:status=ENODATA\x1b\\".to_vec());
+                        self.queue_input(
+                            id,
+                            b"\x1b]5522;type=read:status=ENODATA\x1b\\".to_vec(),
+                            true,
+                        );
                     }
                 }
             }
         }
     }
 
-    fn copy_selection(&mut self, kind: LinuxClipboardKind) {
+    fn copy_selection(&mut self, kind: ClipboardKind) {
         let text = self
             .active()
             .and_then(|tab| tab.session.lock().term.selection_to_string());
@@ -1660,10 +1763,15 @@ impl App {
         }
     }
 
-    fn paste(&mut self, kind: LinuxClipboardKind) {
-        let text = self
-            .clipboard()
-            .and_then(|clipboard| clipboard.get().clipboard(kind).text().ok());
+    fn paste(&mut self, kind: ClipboardKind) {
+        let text = match self.clipboard().and_then(|clipboard| clipboard.text(kind)) {
+            Ok(text) => Some(text),
+            Err(arboard::Error::ContentNotAvailable) => None,
+            Err(error) => {
+                self.clipboard_error("read", error);
+                None
+            }
+        };
         if let (Some(text), true) = (&text, self.search.is_some()) {
             let line = text.lines().next().unwrap_or("").to_string();
             self.search_edit(|query| query.push_str(&line));
@@ -1742,7 +1850,11 @@ impl App {
                     && let Some(term) = self.terminal_mut(id)
                 {
                     term.scroll = 0;
-                    term.write(key.repeat(lines.unsigned_abs() as usize).into_bytes());
+                    self.queue_input(
+                        id,
+                        key.repeat(lines.unsigned_abs() as usize).into_bytes(),
+                        false,
+                    );
                 } else {
                     self.write_active(key.repeat(lines.unsigned_abs() as usize).into_bytes());
                 }
@@ -1789,10 +1901,7 @@ impl App {
         };
         let mode = *term.session.lock().term.mode();
         match input::mouse_report(mouse, mode) {
-            Some(bytes) => {
-                term.write(bytes);
-                true
-            }
+            Some(bytes) => self.queue_input(id, bytes, !pressed),
             None => false,
         }
     }
@@ -1898,7 +2007,7 @@ impl App {
             return;
         }
         if button == MouseButton::Middle {
-            self.paste(LinuxClipboardKind::Primary);
+            self.paste(ClipboardKind::Primary);
             return;
         }
         if button != MouseButton::Left {
@@ -1948,7 +2057,7 @@ impl App {
             self.report_mouse(code, false);
         }
         if self.drag == Drag::Selecting {
-            self.copy_selection(LinuxClipboardKind::Primary);
+            self.copy_selection(ClipboardKind::Primary);
         }
         self.drag = Drag::None;
     }
@@ -2199,7 +2308,7 @@ impl App {
         let show_bar = self.show_tab_bar();
         let content_area = self.content_rect(layout);
         match tabs.active() {
-            Some(Tab::Terminal(tree)) => {
+            Some(Tab::Terminal(tree)) if self.diff_overlay.is_none() => {
                 let area = content_area;
                 let div = Self::divider_px(layout);
                 let (pane_rects, dividers) = tree.layout(area, div);
@@ -2304,7 +2413,11 @@ impl App {
                     &display_theme,
                 );
             }
-            Some(Tab::Settings(_)) | None => {}
+            // A modal diff occupies the content area. Do not enqueue the
+            // underlying terminal glyphs or pictures: the shared renderer
+            // batches text after background quads, so they would otherwise
+            // paint through even an opaque modal.
+            Some(Tab::Terminal(_) | Tab::Settings(_)) | None => {}
         }
 
         if let (Some(text), Some((x, y))) = (&self.preedit, cursor) {
@@ -2365,15 +2478,22 @@ impl App {
         } else if let Some((_, link)) = &self.link {
             frame::draw_link_bar(&mut frame, &link.uri, layout, &display_theme);
         }
+        if let Some((message, _)) = &self.input_notice {
+            frame::draw_link_bar(&mut frame, message, layout, &display_theme);
+        }
         if let Some(prompt) = &prompt {
             frame::draw_consent(&mut frame, prompt, layout, &display_theme);
         }
 
-        if let (Some(window), Some(view)) = (&self.window, views.get(tabs.active_index()))
-            && view.title != self.window_title
-        {
-            window.set_title(&view.title);
-            self.window_title = view.title.clone();
+        if let (Some(window), Some(view)) = (&self.window, views.get(tabs.active_index())) {
+            let title = self.input_notice.as_ref().map_or_else(
+                || view.title.clone(),
+                |(message, _)| format!("{} — {message}", view.title),
+            );
+            if title != self.window_title {
+                window.set_title(&title);
+                self.window_title = title;
+            }
         }
         if let (Some(window), Some((x, y)), true) =
             (&self.window, cursor, cursor != self.ime_cursor)
@@ -2525,11 +2645,13 @@ impl App {
                     None => self.active_mut().ok_or("active tab is not a terminal"),
                 };
                 match term {
-                    Ok(term) => {
-                        term.write(text.into_bytes());
-                        self.redraw();
-                        "OK\n".to_string()
-                    }
+                    Ok(term) => match term.try_write(text.into_bytes()) {
+                        Ok(()) => {
+                            self.redraw();
+                            "OK\n".to_string()
+                        }
+                        Err(error) => format!("ERR {error}\n"),
+                    },
                     Err(message) => format!("ERR {message}\n"),
                 }
             }
@@ -2858,14 +2980,17 @@ impl ApplicationHandler<UserEvent> for App {
         let quick_loader = {
             let (face, cache) = (face.clone(), cache.clone());
             std::thread::spawn(move || {
-                cache
-                    .as_deref()
-                    .and_then(|path| fonts::quick(path, &face))
+                let cached = cache.as_deref().and_then(|path| fonts::quick(path, &face));
+                #[cfg(windows)]
+                return cached;
+                #[cfg(not(windows))]
+                cached
                     .or_else(|| fonts::listed(&face))
                     .or_else(|| fonts::listed_fallback(&face))
             })
         };
         let title = self.args.title.as_deref().unwrap_or("koral");
+        #[cfg(target_os = "linux")]
         let class = self.args.class.as_deref().unwrap_or("koral");
         let attributes = Window::default_attributes()
             .with_title(title)
@@ -2873,12 +2998,23 @@ impl ApplicationHandler<UserEvent> for App {
             .with_transparent(true)
             .with_visible(false)
             .with_decorations(self.config.window_decorations);
+        #[cfg(target_os = "linux")]
         let attributes = WindowAttributesExtWayland::with_name(attributes, class, class);
+        #[cfg(target_os = "linux")]
         let attributes = WindowAttributesExtX11::with_name(attributes, class, class);
+        #[cfg(windows)]
+        let attributes = {
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            use winit::window::Icon;
+            let icon = Icon::from_resource(101, None).ok();
+            attributes
+                .with_window_icon(icon.clone())
+                .with_taskbar_icon(icon)
+        };
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
-                report(&format!("cannot open a window: {error}"));
+                self.startup_error = Some(format!("cannot open a window: {error}"));
                 event_loop.exit();
                 return;
             }
@@ -2890,9 +3026,24 @@ impl ApplicationHandler<UserEvent> for App {
         );
         self.a11y = Some(a11y);
         lag::startup("window");
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
-            Box::new(event_loop.owned_display_handle()),
+        let mut descriptor = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+            event_loop.owned_display_handle(),
         ));
+        // Respect the standard wgpu backend override for reproducible driver
+        // diagnostics. The default remains automatic on both platforms.
+        descriptor.backends = descriptor.backends.with_env();
+        #[cfg(windows)]
+        {
+            if std::env::var_os("WGPU_BACKEND").is_none() {
+                descriptor.backends = wgpu::Backends::DX12;
+            }
+            // The stock HWND swapchain advertises only opaque composition.
+            // wgpu's DirectComposition visual preserves per-pixel alpha.
+            descriptor.backend_options.dx12.presentation_system =
+                wgpu::Dx12SwapchainKind::from_env()
+                    .unwrap_or(wgpu::Dx12SwapchainKind::DxgiFromVisual);
+        }
+        let instance = wgpu::Instance::new(descriptor);
         lag::startup("instance");
         let quick = quick_loader.join().ok().flatten();
         lag::startup(if quick.is_some() {
@@ -2921,14 +3072,21 @@ impl ApplicationHandler<UserEvent> for App {
             fonts
         });
         lag::startup("fonts_ready");
-        let mut renderer = pollster::block_on(Renderer::new(
+        let mut renderer = match pollster::block_on(Renderer::new(
             window.clone(),
             instance,
             &face,
             points,
             fonts,
             self.config.present_mode,
-        ));
+        )) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                self.startup_error = Some(format!("cannot initialize graphics: {error}"));
+                event_loop.exit();
+                return;
+            }
+        };
         renderer.set_line_height(self.config.line_height);
         self.renderer = Some(renderer);
         lag::startup("renderer_ready");
@@ -2982,24 +3140,28 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Reply(id, text) => {
-                if let Some(tab) = self.terminal(id) {
-                    tab.write(text.into_bytes());
-                }
+                self.queue_input(id, text.into_bytes(), true);
             }
-            UserEvent::Copy(text) => self.store(text, LinuxClipboardKind::Clipboard),
+            UserEvent::InputFailed(id, error) => {
+                self.input_rejected(
+                    id,
+                    &format!(
+                        "PTY writer failed ({error}); queued bytes may not have been delivered"
+                    ),
+                );
+            }
+            UserEvent::Copy(text) => self.store(text, ClipboardKind::Clipboard),
             UserEvent::PasteRequest(id, kind, reply) => {
                 if !self.config.clipboard_read {
                     return;
                 }
                 let kind = match kind {
-                    ClipboardType::Selection => LinuxClipboardKind::Primary,
-                    ClipboardType::Clipboard => LinuxClipboardKind::Clipboard,
+                    ClipboardType::Selection => ClipboardKind::Primary,
+                    ClipboardType::Clipboard => ClipboardKind::Clipboard,
                 };
-                let text = self
-                    .clipboard()
-                    .and_then(|c| c.get().clipboard(kind).text().ok());
-                if let (Some(text), Some(tab)) = (text, self.terminal(id)) {
-                    tab.write(reply(&text).into_bytes());
+                let text = self.clipboard().ok().and_then(|c| c.text(kind).ok());
+                if let Some(text) = text {
+                    self.queue_input(id, reply(&text).into_bytes(), true);
                 }
             }
             UserEvent::Title(id, title) => {
@@ -3014,15 +3176,26 @@ impl ApplicationHandler<UserEvent> for App {
                 if in_view {
                     return;
                 }
-                let decision = self.notices.notify(notice.clone(), Instant::now());
+                let decision = self
+                    .notices
+                    .notify_with_focus(notice, Instant::now(), self.focused);
                 match decision {
-                    Decision::Denied | Decision::Held | Decision::Confirm => {
+                    Decision::Confirm => {
+                        if !self.focused
+                            && let Some(window) = &self.window
+                        {
+                            window.request_user_attention(Some(UserAttentionType::Informational));
+                        }
+                        self.redraw();
+                    }
+                    Decision::Denied | Decision::Held => {
                         self.redraw();
                     }
                     Decision::Performed => {
-                        if let Some(ready) = self.notices.take_ready_notice(Instant::now()) {
-                            notify::show(&notice);
-                            let _ = ready;
+                        if let Some(ready) = self.notices.take_ready_notice(Instant::now())
+                            && let Some(window) = &self.window
+                        {
+                            notify::show(window, &ready);
                         }
                     }
                 }
@@ -3074,16 +3247,14 @@ impl ApplicationHandler<UserEvent> for App {
                             .map(|(_, r)| (r, layout))
                     })
                 });
-                if let (Some((rect, layout)), Some(tab)) = (rect, self.terminal(id)) {
+                if let Some((rect, layout)) = rect {
                     let geometry = Self::geometry_for(rect, layout);
-                    tab.write(reply(geometry.window_size()).into_bytes());
+                    self.queue_input(id, reply(geometry.window_size()).into_bytes(), true);
                 }
             }
             UserEvent::Color(id, index, reply) => {
                 let color = self.theme.palette(index);
-                if let Some(tab) = self.terminal(id) {
-                    tab.write(reply(color).into_bytes());
-                }
+                self.queue_input(id, reply(color).into_bytes(), true);
             }
             UserEvent::Ipc(request, reply) => {
                 let response = self.handle_ipc(request, event_loop);
@@ -3124,15 +3295,23 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
+                if focused {
+                    self.notices.notice_focus_gained(Instant::now());
+                }
                 self.blink.reset(Instant::now());
                 if self.mode().contains(TermMode::FOCUS_IN_OUT)
                     && let Some(tab) = self.active()
                 {
-                    tab.write(if focused {
-                        b"\x1b[I".to_vec()
-                    } else {
-                        b"\x1b[O".to_vec()
-                    });
+                    let id = tab.id;
+                    self.queue_input(
+                        id,
+                        if focused {
+                            b"\x1b[I".to_vec()
+                        } else {
+                            b"\x1b[O".to_vec()
+                        },
+                        true,
+                    );
                 }
                 self.redraw();
             }
@@ -3196,7 +3375,10 @@ impl ApplicationHandler<UserEvent> for App {
                         needs_redraw |= tab.scroll != 0;
                         tab.scroll = 0;
                         needs_redraw |= tab.session.lock().term.selection.take().is_some();
-                        tab.write(bytes);
+                        let id = tab.id;
+                        let interrupt = self.mods.control_key()
+                            && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("c"));
+                        self.queue_input(id, bytes, interrupt);
                     }
                     if needs_redraw {
                         self.redraw();
@@ -3209,7 +3391,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if let (Some(bytes), Some(tab)) =
                     (self.kitty_key(&event, Stage::Release), self.active())
                 {
-                    tab.write(bytes);
+                    let id = tab.id;
+                    self.queue_input(id, bytes, true);
                 }
             }
             WindowEvent::Ime(ime) => self.ime(ime),
@@ -3261,8 +3444,10 @@ impl ApplicationHandler<UserEvent> for App {
             self.redraw();
         }
         let now = Instant::now();
-        if let Some(notice) = self.notices.take_ready_notice(now) {
-            notify::show(&notice);
+        if let Some(notice) = self.notices.take_ready_notice(now)
+            && let Some(window) = &self.window
+        {
+            notify::show(window, &notice);
         }
         if self
             .notices
@@ -3315,6 +3500,15 @@ impl ApplicationHandler<UserEvent> for App {
             Some(deadline) => ControlFlow::WaitUntil(deadline),
             None => ControlFlow::Wait,
         });
+    }
+}
+
+#[cfg(windows)]
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(window) = &self.window {
+            notify::clear(window);
+        }
     }
 }
 

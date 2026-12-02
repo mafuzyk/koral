@@ -34,7 +34,7 @@
 # Arch Linux STABLE (1.2.1 — AUR / packaging/arch/PKGBUILD)
 paru -S koral-bin
 
-# Arch Linux 2.0 alpha / nightly (2.0.0-alpha.2, packaging/aur/koral-bin-nightly/PKGBUILD)
+# Arch Linux 2.0 alpha / nightly (packaging/aur/koral-bin-nightly/PKGBUILD)
 paru -S koral-bin-nightly
 
 # NixOS / Nix flakes
@@ -42,14 +42,90 @@ nix run github:mafuzyk/koral
 
 # Prebuilt Linux x86_64 tarball (latest stable)
 curl -fsSLO https://github.com/mafuzyk/koral/releases/latest/download/koral-x86_64-linux.tar.gz
-# For the v2.0.0-alpha.2 prerelease, use this download instead:
-# curl -fsSLO https://github.com/mafuzyk/koral/releases/download/v2.0.0-alpha.2/koral-x86_64-linux.tar.gz
+# For the v2.0.0-alpha.5 prerelease, use this download instead:
+# curl -fsSLO https://github.com/mafuzyk/koral/releases/download/v2.0.0-alpha.5/koral-x86_64-linux.tar.gz
 tar -xzf koral-x86_64-linux.tar.gz
 install -Dm755 koral ~/.local/bin/koral
 ```
 
 > [!NOTE]
 > `koral` targets Linux on Wayland and X11 (`x86_64`), with `--class` setting both Wayland `app_id` and X11 `WM_CLASS`. Any POSIX/interactive shell works out of the box, with native support for `sharky` and standard OSC 133/7 prompt marks.
+
+### Windows native preview
+
+Download the portable ZIP or per-user MSI from the
+[2.0.0-alpha.5 prerelease](https://github.com/mafuzyk/koral/releases/tag/v2.0.0-alpha.5).
+For the portable ZIP, extract the whole archive and open `koral-gui.exe`.
+This preview is a native x86-64 Windows build with ConPTY and the shared
+GPU renderer. No WSL, MSYS2 or Sharky installation is required.
+
+For Kitty graphics on Windows, prepare the pinned Microsoft ConPTY runtime
+beside the binaries; the tested in-box ConPTY discards APC graphics bytes.
+The verified preview packaging includes this runtime and its license.
+
+Build from a Windows terminal with the Rust MSVC toolchain and Windows SDK:
+
+~~~powershell
+cargo build --release --locked --target x86_64-pc-windows-msvc --features windows-gui --bins
+.\scripts\prepare-conpty.ps1 -OutputDir target/x86_64-pc-windows-msvc/release/conpty
+.\target\x86_64-pc-windows-msvc\release\koral-gui.exe
+~~~
+
+Use `koral-gui.exe` for desktop launches and `koral.exe` for CLI commands,
+including `ctl`, output reuse and `diff-blocks`. PowerShell 7 is preferred
+when available, Windows PowerShell is the fallback, and CMD works as a
+regular terminal without automatic structured command marks. The
+`KORAL_SHELL` environment variable or `shell` configuration selects a shell.
+PowerShell integration is session-scoped and uses PSReadLine; turn it off
+with `shell_integration off` if it conflicts with a custom Enter binding.
+Koral does not edit personal shell profiles.
+
+- Config: `%APPDATA%\koral\koral.conf`; cache, logs and saved sessions:
+  `%LOCALAPPDATA%\koral`. Native title bar and Consolas are default on Windows.
+- Windows initializes DX12 DirectComposition first, then attempts the DX12
+  HWND swapchain on initialization failure before normal wgpu backend selection.
+  Explicit backend and presentation overrides are respected. An opaque swapchain
+  preserves the background colour but cannot provide desktop transparency.
+  On fatal window or graphics initialization errors, the desktop launcher
+  displays an error dialog with the log path and exits with a nonzero status.
+  Startup checks include reported device loss during surface configuration;
+  runtime device recovery is not implied.
+  DirectComposition enables premultiplied window alpha. For diagnostics, set `WGPU_BACKEND=dx12` or `vulkan` and
+  `KORAL_PRESENT_LOG=1` in the launching process. The optional
+  `WGPU_DX12_PRESENTATION_SYSTEM=Hwnd` override uses an opaque swapchain.
+  Vulkan and OpenGL presentation on the tested Windows AMD driver did not
+  produce visible test pixels, including in a minimal independent wgpu probe.
+  Successful initialization does not prove visible presentation; other drivers,
+  real automatic recovery and multi-GPU configurations need validation.
+- IPC: local Named Pipes, same SID/session/integrity level, no remote
+  connections. `KORAL_SOCKET` identifies the instance; use `--socket` to
+  target a specific instance. The Windows framing is not a Unix socket.
+- Text and image clipboard operations share Koral's consent policy; PRIMARY
+  selection is local to Koral on Windows and does not initialize the system
+  clipboard. Native clipboard errors are surfaced to the user. File links reveal the target in
+  Explorer instead of executing its association. Matugen remains Linux-only.
+- Notifications from the active focused pane are suppressed. With
+  `notifications ask`, background requests signal window attention, wait
+  up to 60 seconds for the operator, and give up to 15 seconds after first
+  focus to confirm with Ctrl+Shift+Enter or deny with Esc. Neither changing
+  focus again nor a later request extends the deadline. Clipboard consent
+  keeps its independent three-second window. The existing notification
+  default remains `allow`; choose `deny` to disable delivery.
+- Preview packaging, verified local workflows, profiling and limitations:
+  see [Windows preview validation](docs/WINDOWS_PREVIEW_VALIDATION.md).
+  Windows builds use the multi-resolution official icon and version metadata
+  embedded in both EXEs.
+  The MSI uses the same icon for application and shortcut metadata.
+  The ZIP and MSI are unsigned preview packages.
+- See the [compatibility matrix](docs/COMPATIBILITY.md) for the distinction
+  between implemented features, tested transport, virtual displays and
+  outstanding physical desktop and release certification gates.
+- Input admission is bounded in Koral's Windows FIFO; an accepted IPC request
+  is not a receipt of child consumption. ConPTY can buffer input downstream.
+  The writer now closes admissions and reports asynchronous transport errors
+  even when its last message was already handed to the intermediate pipe.
+  Large concurrent senders must not assume that admission bounds the console's
+  total memory usage.
 
 <details>
 <summary>Nix flake outputs, building from source, and optional runtime dependencies</summary>
@@ -189,7 +265,11 @@ full methodology and its `--self-test` option for percentile checks.
 - **Output reuse (`koral @-1` / `@err` / `@<id>`):** pipe the exact stdout of any finished block straight into the next command without re-running (`koral @-1 | jq`, `koral @err | rg error`).
 - **Native block diff (`ctrl+shift+y` / `koral diff-blocks`):** compare the last two blocks (or any two selectors like `koral diff-blocks @-2 @-1`) in a scrollable inline colored diff overlay or unified CLI diff without temporary files.
 - **Block-scoped search & status minimap:** right-edge clickable status ticks (`block_minimap on`) show success/failure/running positions across scrollback; press `ctrl+shift+b` (or toggle `alt+b` inside search) to search only the block under the cursor, and `ctrl+shift+l` to jump straight to the latest failed command.
-- **Status & duration:** every block displays completion status (`✓` / `× <code>`) and elapsed duration on the right.
+- **Status & duration:** blocks display completion status and elapsed duration
+  in the vacant right-hand grid area. When a long command fills the row, the
+  colored gutter marker remains visible and the text label is omitted rather
+  than overpainting terminal cells. The minimap and scrollbar have separate
+  reserved lanes outside the terminal grid.
 - **Prompt navigation & output capture:** jump cleanly between commands (`ctrl+shift+z` / `ctrl+shift+x`) or copy an entire command's output (`ctrl+shift+g`).
 - **Zero rc-file edits:** `shell_integration on` (default) injects `bash` (`--rcfile`), `zsh` (`ZDOTDIR`), and `fish` (`XDG_DATA_DIRS`) hooks from a private runtime directory without modifying your dotfiles. Shell resolution follows `$KORAL_SHELL` → `shell` in `koral.conf` → `sharky` on `PATH` → `$SHELL`.
 

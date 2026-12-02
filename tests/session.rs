@@ -364,6 +364,57 @@ fn output_text_joins_wrapped_lines_and_skips_a_wrapped_command() {
 }
 
 #[test]
+fn multiline_input_is_neither_reused_as_output_nor_hidden_by_folding() {
+    for mark_after_enter in [false, true] {
+        let mut f = Fixture::new(20, 16);
+        f.session.auto_fold_lines = 1;
+        f.feed(PROMPT);
+        f.feed("printf 'first\r\n> second'");
+        if mark_after_enter {
+            f.feed("\r\n");
+        }
+        f.feed("\x1b]133;C;cmdline_url=printf%20%27first%0Asecond%27\x07");
+        if !mark_after_enter {
+            f.feed("\r\n");
+        }
+        f.feed("first\r\nsecond\r\n\x1b]133;D;0\x07");
+        let block = f.session.blocks.latest().unwrap();
+        assert_eq!(block.command_breaks, 1);
+        assert!(block.folded);
+        let id = block.id;
+        f.command("next", &[], 0);
+        assert_eq!(
+            output_text(&f.session.term, &f.session.blocks, id).as_deref(),
+            Some("first\nsecond")
+        );
+        assert_eq!(f.visible(), vec!["$ printf 'first", "> second'", "$ next"]);
+        f.session.term.resize(TermSize::new(8, 16));
+        f.feed("");
+        assert_eq!(
+            output_text(&f.session.term, &f.session.blocks, id).as_deref(),
+            Some("first\nsecond")
+        );
+        assert!(f.visible().iter().any(|line| line.contains("> second")));
+    }
+}
+
+#[test]
+fn auto_fold_counts_output_not_multiline_input() {
+    let mut f = Fixture::new(20, 10);
+    f.session.auto_fold_lines = 1;
+    f.feed(PROMPT);
+    f.feed("echo '\r\n> a\r\n> b'\r\n\x1b]133;C\x07");
+    f.feed("one\r\n\x1b]133;D;0\x07");
+    let b = f.session.blocks.latest().unwrap();
+    assert_eq!(b.command_breaks, 2);
+    assert!(!b.folded);
+    assert_eq!(
+        output_text(&f.session.term, &f.session.blocks, b.id).as_deref(),
+        Some("one")
+    );
+}
+
+#[test]
 fn output_text_never_contains_an_anchor() {
     let mut f = Fixture::new(20, 10);
     f.command("one", &["a"], 0);

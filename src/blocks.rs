@@ -19,6 +19,9 @@ pub struct Block {
     pub prompt_lines: usize,
     /// Line feeds the prompt printed. A reflow changes the rows, never these.
     pub prompt_breaks: usize,
+    /// Hard line breaks within the echoed input, excluding the Enter that
+    /// submits it. Unlike screen rows, these survive width changes.
+    pub command_breaks: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +68,19 @@ impl BlockStore {
 
     pub fn in_prompt(&self) -> bool {
         self.phase == Phase::Prompt
+    }
+
+    pub fn in_input(&self) -> bool {
+        self.phase == Phase::Input
+    }
+
+    pub fn set_command_breaks(&mut self, id: u32, breaks: usize) {
+        if let Some(block) = self.blocks.get_mut(&id)
+            && block.command_breaks != breaks
+        {
+            block.command_breaks = breaks;
+            self.changed();
+        }
     }
 
     /// Test-only diagnostic: counts bytes scanned while in the prompt phase.

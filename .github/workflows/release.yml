@@ -1,37 +1,57 @@
 name: release
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag to build
+        description: Existing legacy Linux tag to promote (2.x is not supported by this workflow)
+        type: string
         required: true
+      approved_commit:
+        description: Exact reviewed commit SHA for the existing tag
+        type: string
+        required: true
+      publish:
+        description: Explicit authorization to publish the legacy Linux release
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   binary:
     name: Binary
+    if: inputs.publish && startsWith(inputs.tag, 'v1.')
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      TAG: ${{ inputs.tag || github.ref_name }}
+      TAG: ${{ inputs.tag }}
+      APPROVED_COMMIT: ${{ inputs.approved_commit }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Validate tag
         run: |
-          if [[ "$TAG" != v* ]]; then
-            echo "::error::Tag must start with 'v' (got: $TAG)"
+          if [[ ! "$TAG" =~ ^v1\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ || ! "$APPROVED_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected an existing legacy tag and an exact approved commit"
             exit 1
           fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Verify exact approved revision
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$APPROVED_COMMIT" ]]
+          [[ -z "$(git status --porcelain)" ]]
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Verify application version before build
+        run: |
+          cargo metadata --locked --no-deps --format-version=1 | python3 -c 'import json,sys; p=[p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="koral"]; sys.exit(0 if p==[sys.argv[1]] else "application/tag version mismatch")' "${TAG#v}"
       - name: Test
         run: cargo test --release --locked
       - name: Build
@@ -39,7 +59,7 @@ jobs:
       - uses: sigstore/cosign-installer@d7543c93d881b35a8faa02e8e3605f69b7a1ce62 # v3.10.0
       - name: Package
         run: |
-          ./target/release/koral --version
+          [[ "$(./target/release/koral --version)" == "koral ${TAG#v}" ]]
           cp target/release/koral assets/koral.desktop assets/koral.svg assets/xterm-koral.terminfo .
           tar -czf koral-x86_64-linux.tar.gz koral koral.desktop koral.svg xterm-koral.terminfo LICENSE
           sha256sum koral-x86_64-linux.tar.gz > SHA256SUMS
@@ -57,9 +77,12 @@ jobs:
             koral-x86_64-linux.tar.gz
       - name: Publish
         run: |
+          # Reject changed tags and never create a missing tag implicitly.
+          actual=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | sort -k2 | tail -1 | cut -f1)
+          [[ "$actual" == "$APPROVED_COMMIT" ]]
           case "$TAG" in
             *-alpha*|*-beta*|*-rc*) prerelease=(--prerelease) ;;
             *) prerelease=() ;;
           esac
-          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --generate-notes --title "koral ${TAG#v}" "${prerelease[@]}"
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --verify-tag --generate-notes --title "koral ${TAG#v}" "${prerelease[@]}"
           gh release upload "$TAG" koral-x86_64-linux.tar.gz SHA256SUMS koral-x86_64-linux.tar.gz.sig koral-x86_64-linux.tar.gz.pem

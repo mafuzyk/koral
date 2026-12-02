@@ -164,11 +164,18 @@ pub fn without_anchors(text: &str) -> String {
 }
 
 pub fn rows<L: EventListener>(term: &Term<L>, blocks: &BlockStore) -> Vec<Row> {
+    let mut result = Vec::new();
+    rows_into(term, blocks, &mut result);
+    result
+}
+
+fn rows_into<L: EventListener>(term: &Term<L>, blocks: &BlockStore, rows: &mut Vec<Row>) {
     let grid = term.grid();
     let (top, bottom) = (grid.topmost_line().0, grid.bottommost_line().0);
     let capacity = (bottom - top + 1).max(0) as usize;
+    rows.clear();
+    rows.reserve(capacity);
     if blocks.is_empty() {
-        let mut rows = Vec::with_capacity(capacity);
         for number in top..=bottom {
             rows.push(Row {
                 line: Line(number),
@@ -176,10 +183,9 @@ pub fn rows<L: EventListener>(term: &Term<L>, blocks: &BlockStore) -> Vec<Row> {
                 hidden: 0,
             });
         }
-        return rows;
+        return;
     }
     if !blocks.any_folded() {
-        let mut rows = Vec::with_capacity(capacity);
         for number in top..=bottom {
             let line = Line(number);
             rows.push(Row {
@@ -188,20 +194,25 @@ pub fn rows<L: EventListener>(term: &Term<L>, blocks: &BlockStore) -> Vec<Row> {
                 hidden: 0,
             });
         }
-        return rows;
+        return;
     }
 
-    let mut rows = Vec::with_capacity(capacity);
     let mut fold_into = None;
-    let mut in_command = false;
-    let prompts: HashSet<i32> = headers(term, blocks)
+    let mut command_end = None;
+    // Folding needs the prompt ranges and block header positions. Scan the
+    // grid once; reuse those positions instead of repeating block_at on
+    // every scrollback row while projecting.
+    let headers = headers(term, blocks);
+    let prompts: HashSet<i32> = headers
         .iter()
         .flat_map(|header| prompt_top(*header, blocks).0..header.0.0)
         .collect();
+    let mut headers = headers.into_iter().peekable();
 
     for number in top..=bottom {
         let line = Line(number);
-        if let Some(id) = block_at(grid, line, blocks) {
+        if headers.peek().is_some_and(|(header, _)| *header == line) {
+            let (_, id) = headers.next().expect("peeked header");
             rows.push(Row {
                 line,
                 block: Some(id),
@@ -209,15 +220,10 @@ pub fn rows<L: EventListener>(term: &Term<L>, blocks: &BlockStore) -> Vec<Row> {
             });
             let folded = blocks.get(id).is_some_and(|block| block.folded);
             fold_into = folded.then_some(rows.len() - 1);
-            in_command = wraps(grid, line);
-        } else if in_command {
-            rows.push(Row {
-                line,
-                block: None,
-                hidden: 0,
+            command_end = folded.then(|| {
+                command_last_row(grid, line, blocks.get(id).map_or(0, |b| b.command_breaks))
             });
-            in_command = wraps(grid, line);
-        } else if prompts.contains(&number) {
+        } else if command_end.is_some_and(|end| line <= end) || prompts.contains(&number) {
             rows.push(Row {
                 line,
                 block: None,
@@ -234,7 +240,6 @@ pub fn rows<L: EventListener>(term: &Term<L>, blocks: &BlockStore) -> Vec<Row> {
             });
         }
     }
-    rows
 }
 
 pub fn row_of(rows: &[Row], line: Line) -> Option<usize> {
@@ -303,8 +308,13 @@ impl RowProjection {
             self.hits += 1;
             return true;
         }
-        let fresh = Arc::new(rows(term, blocks));
-        self.cache = fresh;
+        if let Some(cache) = Arc::get_mut(&mut self.cache) {
+            rows_into(term, blocks, cache);
+        } else {
+            // Existing frame snapshots are immutable; don't clone their
+            // entire contents just to immediately overwrite them.
+            self.cache = Arc::new(rows(term, blocks));
+        }
         self.key = Some(key);
         false
     }
@@ -363,11 +373,7 @@ pub fn output_text<L: EventListener>(
     let headers = headers(term, blocks);
     let index = headers.iter().position(|(_, header)| *header == id)?;
 
-    let mut start = headers[index].0;
-    while wraps(grid, start) {
-        start = Line(start.0 + 1);
-    }
-    start = Line(start.0 + 1);
+    let start = command_last_row(grid, headers[index].0, blocks.get(id)?.command_breaks) + 1;
     let end = headers
         .get(index + 1)
         .map_or(grid.cursor.point.line, |next| prompt_top(*next, blocks) - 1);
@@ -404,6 +410,25 @@ fn wraps(grid: &Grid<Cell>, line: Line) -> bool {
     grid[line][Column(grid.columns() - 1)]
         .flags
         .contains(Flags::WRAPLINE)
+}
+
+/// Last input row, including explicit continuation lines and their wraps.
+/// Reconstruct from hard breaks instead of storing a volatile grid position.
+pub(crate) fn command_last_row(grid: &Grid<Cell>, mut line: Line, breaks: usize) -> Line {
+    let bottom = grid.bottommost_line();
+    for _ in 0..breaks {
+        while line < bottom && wraps(grid, line) {
+            line += 1;
+        }
+        if line == bottom {
+            return line;
+        }
+        line += 1;
+    }
+    while line < bottom && wraps(grid, line) {
+        line += 1;
+    }
+    line
 }
 
 pub fn previous_prompt(rows: &[Row], top: usize) -> Option<usize> {

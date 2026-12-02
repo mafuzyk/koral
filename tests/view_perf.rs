@@ -322,3 +322,71 @@ fn frame_reset_keeps_lengths_zero_and_capacities_intact() {
         "a second frame draws the same rows"
     );
 }
+
+#[test]
+fn large_scrollback_projection_workload() {
+    let config = Config {
+        scrolling_history: 20_000,
+        ..Config::default()
+    };
+    let term = Term::new(config, &TermSize::new(80, 24), VoidListener);
+    let mut session = Session::new(term);
+    let now = Instant::now();
+    let mut input = Vec::new();
+    for _ in 0..200 {
+        input.extend_from_slice(PROMPT.as_bytes());
+        input.extend_from_slice(b"command\r\n\x1b]133;C\x1b\\");
+        for _ in 0..100 {
+            input.extend_from_slice(b"fixed scrollback workload\r\n");
+        }
+        input.extend_from_slice(b"\x1b]133;D;0\x1b\\");
+    }
+    session.feed(&input, now);
+    let mut projection = RowProjection::default();
+    let repeats = 120;
+    for folded in [false, true] {
+        let ids: Vec<_> = session.blocks.iter().map(|b| b.id).collect();
+        for id in ids {
+            session.blocks.set_folded(id, folded && id % 3 == 0);
+        }
+        let expected = rows(&session.term, &session.blocks);
+        let started = Instant::now();
+        for revision in 0..repeats {
+            assert!(!projection.refresh(&session.term, &session.blocks, revision));
+            std::hint::black_box(projection.rows());
+        }
+        let duration = started.elapsed();
+        assert_eq!(projection.rows(), expected);
+        eprintln!(
+            "projection folded={folded} rows={} repetitions={repeats} elapsed_ms={:.2}",
+            expected.len(),
+            duration.as_secs_f64() * 1000.0
+        );
+    }
+}
+
+#[test]
+fn projection_reuses_unique_storage_but_preserves_shared_frame_snapshots() {
+    let mut fixture = Fixture::new(40, 12);
+    fixture.command("first", &["one", "two"]);
+    let mut projection = RowProjection::default();
+    fixture.refresh(&mut projection);
+    let pointer = projection.rows().as_ptr();
+    fixture.feed("extra");
+    fixture.refresh(&mut projection);
+    assert_eq!(
+        projection.rows().as_ptr(),
+        pointer,
+        "unique projection should reuse storage"
+    );
+    let snapshot = projection.shared();
+    let previous = snapshot.as_ref().clone();
+    fixture.command("second", &["three", "four"]);
+    fixture.refresh(&mut projection);
+    assert_eq!(snapshot.as_ref(), &previous);
+    assert_eq!(
+        projection.rows(),
+        rows(&fixture.session.term, &fixture.session.blocks)
+    );
+    assert_ne!(projection.rows().as_ptr(), snapshot.as_ptr());
+}

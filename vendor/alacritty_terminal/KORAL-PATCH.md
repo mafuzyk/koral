@@ -8,8 +8,9 @@ Provenance:
 - Vendored files: `src/`, `Cargo.toml`, `README.md`, `LICENSE-APACHE`,
   `.cargo_vcs_info.json`, plus `koral.patch` and this note. The crate's 46 MB
   `tests/ref` fixtures are not vendored; `Cargo.toml` sets `autotests = false`.
-- No other file differs from the published crate. `koral.patch` is the complete
-  difference against the registry source.
+- The original `koral.patch` records the initial picture/ASCII changes.
+  Later Windows transport changes are represented by the version-controlled
+  vendored source and frozen source manifests, not that historical patch alone.
 
 ## Patch
 
@@ -42,3 +43,12 @@ grid when the VT parser is proven to be in `Ground` state, `LINE_WRAP` is enable
 `INSERT` mode is off, the active charset is `Ascii`, and `cursor.template.extra` is
 `None`. Cells carrying `extra` metadata or wide-character flags delegate to
 `Term::write_at_cursor` so picture anchors and wide-glyph cleanup stay exact.
+
+## Windows transport failure reporting
+
+The intermediate asynchronous writer reports the original nonempty sink
+failure to its owner once, even if it has already admitted the last message.
+Registration may follow an early failure. Empty piper probes do not invoke
+the OS sink; a nonempty zero write becomes WriteZero. The owner closes the
+bounded FIFO and sends a UI failure event unless the pane is already closing.
+Tests exercise delayed error and zero write, early error and normal close.

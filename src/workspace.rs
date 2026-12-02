@@ -1,5 +1,4 @@
-use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::ipc::json_string;
@@ -52,19 +51,27 @@ pub fn validate_name(name: &str) -> Result<(), String> {
             "invalid session name '{name}': only [a-zA-Z0-9._-] allowed"
         ));
     }
+    #[cfg(windows)]
+    {
+        // DOS device aliases are reserved even when followed by an extension.
+        let base = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (base.len() == 4
+                && (base.starts_with("COM") || base.starts_with("LPT"))
+                && matches!(base.as_bytes()[3], b'1'..=b'9'))
+        {
+            return Err(format!("reserved Windows session name '{name}'"));
+        }
+    }
     Ok(())
 }
 
 pub fn dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/state"))
-        })
-        .map(|state| state.join("koral/sessions"))
+    crate::platform::state_root().map(|state| state.join("sessions"))
 }
 
 pub fn save(dir: &Path, session: &SavedSession) -> Result<PathBuf, String> {
@@ -75,25 +82,13 @@ pub fn save(dir: &Path, session: &SavedSession) -> Result<PathBuf, String> {
             session.version
         ));
     }
-    fs::create_dir_all(dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
-    let _ = fs::set_permissions(dir, Permissions::from_mode(0o700));
+    crate::platform::private_dir(dir)
+        .map_err(|err| format!("cannot secure {}: {err}", dir.display()))?;
 
     let payload = encode_json(session);
     let target = dir.join(format!("{}.json", session.name));
-    let tmp = dir.join(format!(".{}.json.tmp.{}", session.name, std::process::id()));
-
-    if let Err(err) = fs::write(&tmp, payload.as_bytes()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("cannot write {}: {err}", tmp.display()));
-    }
-    if let Err(err) = fs::set_permissions(&tmp, Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("cannot secure {}: {err}", tmp.display()));
-    }
-    if let Err(err) = fs::rename(&tmp, &target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("cannot rename {}: {err}", target.display()));
-    }
+    crate::platform::atomic_write(&target, payload.as_bytes(), true)
+        .map_err(|err| format!("cannot save {}: {err}", target.display()))?;
     Ok(target)
 }
 

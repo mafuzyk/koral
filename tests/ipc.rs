@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -9,6 +10,16 @@ use koral::ipc::{
     render_list_text, send, watch,
 };
 use koral::splits::{Axis, Dir};
+
+fn endpoint(label: &str) -> PathBuf {
+    #[cfg(unix)]
+    return std::env::temp_dir().join(format!("koral-ipc-{label}-{}.sock", std::process::id()));
+    #[cfg(windows)]
+    return PathBuf::from(format!(
+        r"\\.\pipe\koral-test-{label}-{}",
+        std::process::id()
+    ));
+}
 
 #[test]
 fn wire_encode_decode_round_trips_all_commands() {
@@ -143,8 +154,9 @@ fn cli_parser_handles_socket_flag_and_subcommands() {
 }
 
 #[test]
-fn unix_socket_server_replies_cleans_up_and_sets_0600_mode() {
-    let sock = std::env::temp_dir().join(format!("koral-ipc-test-{}.sock", std::process::id()));
+fn native_server_replies_and_cleans_up() {
+    let sock = endpoint("reply");
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&sock);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_cb = seen.clone();
@@ -160,8 +172,11 @@ fn unix_socket_server_replies_cleans_up_and_sets_0600_mode() {
     })
     .expect("bind ipc test socket");
 
-    let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     let out = send(Some(sock.clone()), &Request::List).unwrap();
     assert_eq!(out, "tab 0 pane 0");
@@ -176,7 +191,10 @@ fn unix_socket_server_replies_cleans_up_and_sets_0600_mode() {
     assert_eq!(seen.lock().unwrap().len(), 2);
 
     drop(server);
+    #[cfg(unix)]
     assert!(!sock.exists());
+    #[cfg(windows)]
+    assert!(send(Some(sock), &Request::List).is_err());
 }
 
 #[test]
@@ -425,7 +443,8 @@ fn get_block_output_and_ndjson_watch_stream_work() {
         "{\"version\":1,\"event\":\"command_end\",\"pane_id\":4,\"block_id\":7,\"command\":\"cargo test\",\"cwd\":\"/tmp\",\"status\":0}"
     );
 
-    let sock = std::env::temp_dir().join(format!("koral-ipc-watch-{}.sock", std::process::id()));
+    let sock = endpoint("watch");
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&sock);
     let server = Server::bind_with(sock.clone(), |_, tx| {
         let _ = tx.send("OK\n".to_string());
@@ -455,4 +474,39 @@ fn get_block_output_and_ndjson_watch_stream_work() {
     drop(server);
     let _ = handle.join();
     assert_eq!(seen.lock().unwrap().as_slice(), [ev_json]);
+}
+
+#[cfg(windows)]
+#[test]
+fn concurrent_named_pipe_clients_and_duplicate_server_denial() {
+    let path = endpoint("concurrent");
+    let server = Server::bind_with(path.clone(), |req, tx| {
+        assert_eq!(req, Request::List);
+        let _ = tx.send("OK\npong\n".into());
+    })
+    .unwrap();
+    assert!(Server::bind_with(path.clone(), |_, _| {}).is_err());
+    let clients: Vec<_> = (0..8)
+        .map(|_| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                assert_eq!(send(Some(path), &Request::List).unwrap(), "pong");
+            })
+        })
+        .collect();
+    for client in clients {
+        client.join().unwrap();
+    }
+    assert!(
+        send(
+            Some(path.clone()),
+            &Request::SendText {
+                pane: None,
+                text: "x".repeat(70_000)
+            }
+        )
+        .is_err()
+    );
+    drop(server);
+    assert!(send(Some(path), &Request::List).is_err());
 }

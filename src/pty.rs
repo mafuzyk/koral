@@ -1,10 +1,13 @@
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel};
+#[cfg(unix)]
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -25,9 +28,15 @@ use crate::session::Session;
 use crate::tabs::clean_title;
 use crate::view::{Row, RowProjection};
 
+#[cfg(windows)]
+mod input_queue;
+#[cfg(windows)]
+pub use input_queue::WindowsInputQueue;
+
 const SCROLLBACK: usize = 10_000;
 const DEFAULT_REFRESH_MILLIHERTZ: u32 = 60_000;
 /// Longest a writer waits on a full PTY before checking whether the tab still exists.
+#[cfg(unix)]
 const WRITE_WAIT: Duration = Duration::from_millis(100);
 /// An adaptive staging buffer stops growing at 1 MiB so a burst cannot pin the RSS.
 const MAX_STAGE: usize = 1024 * 1024;
@@ -64,6 +73,7 @@ pub enum UserEvent {
     Redraw,
     Exited(u64),
     Reply(u64, String),
+    InputFailed(u64, String),
     Copy(String),
     PasteRequest(u64, ClipboardType, PasteReply),
     Color(u64, usize, ColorReply),
@@ -153,7 +163,10 @@ pub struct Terminal {
     pub title: Option<String>,
     pub rang: bool,
     pty: Option<Arc<Mutex<Pty>>>,
+    #[cfg(unix)]
     writer: Sender<Vec<u8>>,
+    #[cfg(windows)]
+    writer: WindowsInputQueue,
     wake: Arc<Poller>,
     closed: Arc<AtomicBool>,
     refresh_millihertz: Arc<AtomicU32>,
@@ -232,20 +245,84 @@ impl Terminal {
         for (key, value) in extra_env {
             env.insert(key.clone(), value.clone());
         }
+        #[cfg(windows)]
+        let conpty_runtime = {
+            let exe = std::env::current_exe()?;
+            let dir = exe
+                .parent()
+                .ok_or_else(|| std::io::Error::other("executable has no directory"))?
+                .join("conpty");
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() => Some(dir),
+                Ok(_) => return Err(std::io::Error::other("invalid ConPTY runtime directory")),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            }
+        };
+        #[cfg(windows)]
+        env.insert(
+            "KORAL_CONPTY_BACKEND".into(),
+            if conpty_runtime.is_some() {
+                "microsoft-1.25.261109001"
+            } else {
+                "system"
+            }
+            .into(),
+        );
         let options = Options {
             shell: Some(Shell::new(shell.to_string(), args.to_vec())),
             working_directory: cwd,
             drain_on_exit: false,
             env,
+            #[cfg(windows)]
+            escape_args: true,
+            #[cfg(windows)]
+            conpty_runtime,
         };
         let pty = Arc::new(Mutex::new(tty::new(&options, geometry.window_size(), id)?));
 
+        #[cfg(unix)]
         let (writer, inbox) = channel::<Vec<u8>>();
-        let output = locked(&pty).file().try_clone()?;
-        std::thread::spawn(move || write_loop(output, inbox));
-
+        #[cfg(windows)]
+        let writer = WindowsInputQueue::default();
         let wake = Arc::new(Poller::new()?);
         let closed = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        {
+            let output = locked(&pty).file().try_clone()?;
+            std::thread::spawn(move || write_loop(output, inbox));
+        }
+        #[cfg(windows)]
+        {
+            // The lower asynchronous writer can fail after admitting the
+            // final message, while our FIFO is idle. Close admissions and
+            // notify immediately, preserving the original transport error.
+            let failed_queue = writer.clone();
+            let failed_closed = closed.clone();
+            let failed_proxy = proxy.clone();
+            let failure_reported = Arc::new(AtomicBool::new(false));
+            let lower_reported = failure_reported.clone();
+            locked(&pty).writer().on_failure(move |error| {
+                failed_queue.close();
+                if !failed_closed.load(Ordering::Acquire)
+                    && !lower_reported.swap(true, Ordering::AcqRel)
+                {
+                    let _ = failed_proxy.send_event(UserEvent::InputFailed(id, error.to_string()));
+                }
+            });
+            let pty = pty.clone();
+            let closed = closed.clone();
+            let inbox = writer.clone();
+            let proxy = proxy.clone();
+            std::thread::spawn(move || {
+                if let Err(error) = write_loop_windows(pty, inbox, closed.clone())
+                    && !closed.load(Ordering::Acquire)
+                    && !failure_reported.swap(true, Ordering::AcqRel)
+                {
+                    let _ = proxy.send_event(UserEvent::InputFailed(id, error.to_string()));
+                }
+            });
+        }
         let refresh_millihertz = Arc::new(AtomicU32::new(0));
         let reader_refresh = refresh_millihertz.clone();
         let reader_pty = pty.clone();
@@ -283,8 +360,28 @@ impl Terminal {
             .store(refresh.unwrap_or(0), Ordering::Relaxed);
     }
 
-    pub fn write(&self, bytes: Vec<u8>) {
-        let _ = self.writer.send(bytes);
+    /// Do not block the GUI or acknowledge a request that was not queued.
+    pub fn try_write(&self, bytes: Vec<u8>) -> Result<(), &'static str> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("terminal is closed");
+        }
+        #[cfg(unix)]
+        return self
+            .writer
+            .send(bytes)
+            .map_err(|_| "terminal input is closed");
+        #[cfg(windows)]
+        self.writer.send(bytes)
+    }
+
+    pub fn try_write_control(&self, bytes: Vec<u8>) -> Result<(), &'static str> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("terminal is closed");
+        }
+        #[cfg(unix)]
+        return self.try_write(bytes);
+        #[cfg(windows)]
+        self.writer.send_control(bytes)
     }
 
     pub fn resize(&mut self, geometry: Geometry) {
@@ -310,6 +407,8 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         // Wake the reader so it releases the PTY, which then hangs up the child.
         self.closed.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        self.writer.close();
         let _ = self.wake.notify();
         if let Some(pty) = self.pty.take() {
             // Off the window thread: `Pty::drop` calls `child.wait()` which can block.
@@ -319,6 +418,7 @@ impl Drop for Terminal {
 }
 
 /// Drains the input channel into the PTY, and stops as soon as the tab is gone.
+#[cfg(unix)]
 pub fn write_loop(mut output: File, inbox: Receiver<Vec<u8>>) {
     let poller = Poller::new().ok();
     if let Some(poller) = &poller {
@@ -364,6 +464,17 @@ pub fn write_loop(mut output: File, inbox: Receiver<Vec<u8>>) {
             Err(_) => return,
         }
     }
+}
+
+/// The vendored ConPTY backend has a bounded asynchronous writer. Never hold
+/// the PTY mutex while waiting for it to accept more bytes.
+#[cfg(windows)]
+pub fn write_loop_windows(
+    pty: Arc<Mutex<Pty>>,
+    inbox: WindowsInputQueue,
+    closed: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    inbox.drain_to(&closed, |bytes| locked(&pty).writer().write(bytes))
 }
 
 /// When the window should repaint while a PTY is being read.
@@ -500,9 +611,17 @@ pub fn pump(
 
     let mut events = Events::new();
     let mut stage = Vec::new();
+    #[cfg(windows)]
+    let mut exit_seen: Option<(Option<ExitStatus>, Instant)> = None;
+    #[cfg(windows)]
+    let mut eof_seen: Option<Instant> = None;
     loop {
         events.clear();
-        if poller.wait(&mut events, None).is_err() || closed.load(Ordering::SeqCst) {
+        #[cfg(windows)]
+        let wait = (exit_seen.is_some() || eof_seen.is_some()).then_some(Duration::from_millis(20));
+        #[cfg(not(windows))]
+        let wait = None;
+        if poller.wait(&mut events, wait).is_err() || closed.load(Ordering::SeqCst) {
             return None;
         }
         // The child's death is authoritative: a job left behind can hold the slave open for good.
@@ -523,9 +642,32 @@ pub fn pump(
         if !burst.capped() || exit.is_some() {
             sink(None);
         }
+        #[cfg(windows)]
+        {
+            if let Some(status) = exit {
+                exit_seen.get_or_insert((status, Instant::now()));
+            }
+            // ConPTY output crosses an additional asynchronous pipe. The exit
+            // signal can arrive before its last bytes. Drain within a bounded
+            // grace period, even when a descendant retains a handle.
+            if let Some((status, at)) = exit_seen {
+                if burst.eof() || at.elapsed() >= Duration::from_millis(500) {
+                    let _ = locked(pty).deregister(poller);
+                    return status;
+                }
+            } else if burst.eof() {
+                let at = eof_seen.get_or_insert_with(Instant::now);
+                if at.elapsed() >= Duration::from_millis(500) {
+                    let _ = locked(pty).deregister(poller);
+                    return None;
+                }
+            }
+        }
+        #[cfg(not(windows))]
         if burst.eof() {
             return exit.flatten();
         }
+        #[cfg(not(windows))]
         if exit.is_some() {
             return exit.flatten();
         }
@@ -611,6 +753,7 @@ fn read_loop(
             let _ = to_parser.send(None);
         }
     });
+    closed.store(true, Ordering::Release);
     drop(to_parser);
     let _ = parser.join();
 }

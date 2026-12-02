@@ -16,6 +16,7 @@ pub mod links;
 pub mod marks;
 pub mod matugen;
 pub mod notify;
+pub mod platform;
 pub mod pty;
 pub mod render;
 pub mod search;

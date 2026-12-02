@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::io::Error;
 use std::num::NonZeroU32;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::ptr;
@@ -10,9 +11,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use polling::os::iocp::{CompletionPacket, PollerIocpExt};
 use polling::{Event, Poller};
 
-use windows_sys::Win32::Foundation::{BOOLEAN, FALSE, HANDLE};
+use windows_sys::Win32::Foundation::{
+    BOOLEAN, FALSE, HANDLE, DUPLICATE_SAME_ACCESS, DuplicateHandle, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessId, INFINITE, RegisterWaitForSingleObject, UnregisterWait,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessId, INFINITE, RegisterWaitForSingleObject, UnregisterWaitEx,
     WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE,
 };
 
@@ -35,7 +38,8 @@ extern "system" fn child_exit_callback(ctx: *mut c_void, timed_out: BOOLEAN) {
         return;
     }
 
-    let event_tx: Box<_> = unsafe { Box::from_raw(ctx as *mut ChildExitSender) };
+    // The watcher retains the allocation until the callback is unregistered.
+    let event_tx = unsafe { &*(ctx as *const ChildExitSender) };
 
     let mut exit_code = 0_u32;
     let child_handle = event_tx.child_handle.load(Ordering::Relaxed) as HANDLE;
@@ -55,15 +59,25 @@ pub struct ChildExitWatcher {
     interest: Arc<Mutex<Option<Interest>>>,
     child_handle: AtomicPtr<c_void>,
     pid: Option<NonZeroU32>,
+    process: Option<OwnedHandle>,
+    context: Option<Box<ChildExitSender>>,
 }
 
 impl ChildExitWatcher {
     pub fn new(child_handle: HANDLE) -> Result<ChildExitWatcher, Error> {
+        // The caller may close its handle immediately after constructing us.
+        let mut duplicate = ptr::null_mut();
+        let current = unsafe { GetCurrentProcess() };
+        if unsafe { DuplicateHandle(current, child_handle, current, &mut duplicate, 0, 0, DUPLICATE_SAME_ACCESS) } == 0 {
+            return Err(Error::last_os_error());
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(duplicate) };
+        let child_handle = process.as_raw_handle();
         let (event_tx, event_rx) = mpsc::channel();
 
         let mut wait_handle: HANDLE = ptr::null_mut();
         let interest = Arc::new(Mutex::new(None));
-        let sender_ref = Box::new(ChildExitSender {
+        let mut sender_ref = Box::new(ChildExitSender {
             sender: event_tx,
             interest: interest.clone(),
             child_handle: AtomicPtr::from(child_handle),
@@ -74,7 +88,7 @@ impl ChildExitWatcher {
                 &mut wait_handle,
                 child_handle,
                 Some(child_exit_callback),
-                Box::into_raw(sender_ref).cast(),
+                (&mut *sender_ref as *mut ChildExitSender).cast(),
                 INFINITE,
                 WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE,
             )
@@ -90,6 +104,8 @@ impl ChildExitWatcher {
                 pid,
                 child_handle: AtomicPtr::from(child_handle),
                 wait_handle: AtomicPtr::from(wait_handle),
+                process: Some(process),
+                context: Some(sender_ref),
             })
         }
     }
@@ -126,8 +142,12 @@ impl ChildExitWatcher {
 
 impl Drop for ChildExitWatcher {
     fn drop(&mut self) {
-        unsafe {
-            UnregisterWait(self.wait_handle.load(Ordering::Relaxed) as HANDLE);
+        // INVALID_HANDLE_VALUE makes this synchronous: no callback can still
+        // access our context once it succeeds.
+        if unsafe { UnregisterWaitEx(self.wait_handle.load(Ordering::Relaxed) as HANDLE, INVALID_HANDLE_VALUE) } == 0 {
+            // Fail safe: never free a context which Windows might still call.
+            if let Some(context) = self.context.take() { std::mem::forget(context); }
+            if let Some(process) = self.process.take() { std::mem::forget(process); }
         }
     }
 }

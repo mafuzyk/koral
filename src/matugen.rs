@@ -1,9 +1,14 @@
-use std::ffi::CString;
-use std::io::{ErrorKind, Read};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::CString,
+    io::{ErrorKind, Read},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    },
+};
 
 use winit::event_loop::EventLoopProxy;
 
@@ -11,10 +16,13 @@ use crate::config;
 use crate::pty::UserEvent;
 use crate::theme::Theme;
 
+#[cfg(target_os = "linux")]
 const IN_CLOEXEC: i32 = 0o2000000;
 // IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE
+#[cfg(target_os = "linux")]
 const WATCH_MASK: u32 = 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_0080 | 0x0000_0100;
 
+#[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn inotify_init1(flags: i32) -> i32;
     fn inotify_add_watch(fd: i32, pathname: *const std::ffi::c_char, mask: u32) -> i32;
@@ -32,7 +40,7 @@ pub fn theme(enabled: bool) -> Theme {
 
 pub fn resolve_theme(enabled: bool, name: Option<&str>) -> Theme {
     let colors = colors_path()
-        .filter(|_| enabled)
+        .filter(|_| enabled && cfg!(target_os = "linux"))
         .and_then(|path| std::fs::read_to_string(path).ok());
     colors.map_or_else(
         || Theme::resolve_named(name),
@@ -60,19 +68,30 @@ pub fn add_template(source: &str, template: &Path, output: &Path) -> Option<Stri
 
 /// Whether a usable `matugen` is installed: the toggle has nothing to run without it.
 pub fn on_path(path: Option<&std::ffi::OsStr>) -> bool {
-    use std::os::unix::fs::PermissionsExt;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
 
-    let Some(path) = path else {
-        return false;
-    };
-    std::env::split_paths(path).any(|dir| {
-        std::fs::metadata(dir.join("matugen"))
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    })
+        let Some(path) = path else {
+            return false;
+        };
+        std::env::split_paths(path).any(|dir| {
+            std::fs::metadata(dir.join("matugen"))
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+    }
 }
 
 /// Makes the next matugen run write Koral's colours.
 pub fn install() -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err("Matugen integration is only available on Linux".to_string());
+    }
     if !on_path(std::env::var_os("PATH").as_deref()) {
         return Err("matugen is not installed".to_string());
     }
@@ -110,6 +129,7 @@ pub fn diff_stamps(
     (colors, config)
 }
 
+#[cfg(target_os = "linux")]
 fn add_watches(fd: i32) {
     let Some(home) = config::home() else {
         return;
@@ -137,23 +157,71 @@ fn notify_changes(proxy: &EventLoopProxy<UserEvent>, seen: &mut [Option<SystemTi
 pub fn watch(proxy: EventLoopProxy<UserEvent>) {
     std::thread::spawn(move || {
         let mut seen = modified();
-        let fd = unsafe { inotify_init1(IN_CLOEXEC) };
-        if fd >= 0 {
-            // SAFETY: `fd` is a valid owned file descriptor from `inotify_init1`.
-            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-            add_watches(file.as_raw_fd());
-            let mut buffer = [0u8; 4096];
-            loop {
-                match file.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        add_watches(file.as_raw_fd());
+        #[cfg(target_os = "linux")]
+        {
+            let fd = unsafe { inotify_init1(IN_CLOEXEC) };
+            if fd >= 0 {
+                // SAFETY: `fd` is a valid owned file descriptor from `inotify_init1`.
+                let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+                add_watches(file.as_raw_fd());
+                let mut buffer = [0u8; 4096];
+                loop {
+                    match file.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            add_watches(file.as_raw_fd());
+                            if !notify_changes(&proxy, &mut seen) {
+                                return;
+                            }
+                        }
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        if let Some(dir) = config::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
+            use crate::platform::windows::wide;
+            use windows_sys::Win32::Foundation::{
+                INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            };
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+                FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification, FindFirstChangeNotificationW,
+                FindNextChangeNotification,
+            };
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let handle = unsafe {
+                    FindFirstChangeNotificationW(
+                        wide(dir.as_os_str()).as_ptr(),
+                        0,
+                        FILE_NOTIFY_CHANGE_FILE_NAME
+                            | FILE_NOTIFY_CHANGE_LAST_WRITE
+                            | FILE_NOTIFY_CHANGE_SIZE,
+                    )
+                };
+                if handle != INVALID_HANDLE_VALUE {
+                    loop {
+                        let result = unsafe { WaitForSingleObject(handle, 1000) };
+                        if result == WAIT_OBJECT_0 {
+                            if unsafe { FindNextChangeNotification(handle) } == 0 {
+                                break;
+                            }
+                        } else if result != WAIT_TIMEOUT {
+                            break;
+                        }
                         if !notify_changes(&proxy, &mut seen) {
+                            unsafe {
+                                FindCloseChangeNotification(handle);
+                            }
                             return;
                         }
                     }
-                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                    Err(_) => break,
+                    unsafe {
+                        FindCloseChangeNotification(handle);
+                    }
                 }
             }
         }

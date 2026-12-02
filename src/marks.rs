@@ -189,8 +189,23 @@ impl Scanner {
 fn parse(body: &[u8]) -> Option<Mark> {
     let body = std::str::from_utf8(body).ok()?;
     if let Some(url) = body.strip_prefix("7;") {
-        let (_host, path) = url.strip_prefix("file://")?.split_once('/')?;
-        return Some(Mark::Cwd(format!("/{}", percent_decode(path)?)));
+        let (host, path) = url.strip_prefix("file://")?.split_once('/')?;
+        let path = percent_decode(path)?;
+        #[cfg(windows)]
+        {
+            let drive_path = path.as_bytes().get(1) == Some(&b':')
+                && path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && path.as_bytes().get(2) == Some(&b'/');
+            if !host.is_empty() && (!host.eq_ignore_ascii_case("localhost") || !drive_path) {
+                return Some(Mark::Cwd(format!("//{host}/{path}")));
+            }
+            if drive_path {
+                return Some(Mark::Cwd(path));
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = host;
+        return Some(Mark::Cwd(format!("/{path}")));
     }
 
     if let Some(rest) = body.strip_prefix("777;notify;") {

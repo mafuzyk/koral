@@ -137,16 +137,21 @@ fn finds_local_file_paths_from_cwd_home_and_root() {
         at_in(&session.term, point(0, col), cwd, home)
     };
 
+    let expected = if cfg!(windows) {
+        format!("file:///{}", file.to_string_lossy().replace('\\', "/"))
+    } else {
+        format!("file://{}", file.display())
+    };
     let rel = run("at src/main.rs:12:4.", 8, Some(cwd), None).unwrap();
-    assert_eq!(rel.uri, format!("file://{}", file.display()));
+    assert_eq!(rel.uri, expected);
     assert_eq!(rel.range, point(0, 3)..=point(0, 13));
 
     let abs_line = format!("see {} ok", file.display());
     let abs = run(&abs_line, 6, None, None).unwrap();
-    assert_eq!(abs.uri, format!("file://{}", file.display()));
+    assert_eq!(abs.uri, expected);
 
     let tilde = run("open ~/src/main.rs", 8, None, Some(cwd)).unwrap();
-    assert_eq!(tilde.uri, format!("file://{}", file.display()));
+    assert_eq!(tilde.uri, expected);
 
     assert!(run("missing src/nope.rs", 10, Some(cwd), None).is_none());
     assert!(run("plain word", 2, Some(cwd), None).is_none());

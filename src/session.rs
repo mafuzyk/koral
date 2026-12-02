@@ -212,6 +212,30 @@ impl<L: EventListener> Session<L> {
                             _ => None,
                         };
                         let finished_ok = mark == Mark::CommandEnd(Some(0));
+                        if matches!(mark, Mark::CommandStart(_))
+                            && blocks.in_input()
+                            && let Some(id) = blocks.latest().map(|block| block.id)
+                            && let Some(header) = find_anchor_back(term, id)
+                        {
+                            let grid = term.grid();
+                            let cursor = grid.cursor.point;
+                            let last = Column(grid.columns() - 1);
+                            let mut end = cursor.line;
+                            // POSIX preexec commonly follows the submitting LF;
+                            // PSReadLine may emit the mark before that LF.
+                            if end > header
+                                && cursor.column.0 == 0
+                                && !grid[Line(end.0 - 1)][last].flags.contains(Flags::WRAPLINE)
+                            {
+                                end -= 1;
+                            }
+                            let breaks = (header.0..end.0)
+                                .filter(|row| {
+                                    !grid[Line(*row)][last].flags.contains(Flags::WRAPLINE)
+                                })
+                                .count();
+                            blocks.set_command_breaks(id, breaks);
+                        }
                         if let Some(id) = blocks.apply(mark, now) {
                             let line = anchor(term, id, *prompt_start);
                             let feeds = blocks.get(id).map_or(0, |block| block.prompt_breaks);
@@ -223,14 +247,9 @@ impl<L: EventListener> Session<L> {
                             && let Some(anchor_line) = find_anchor_back(term, block_id)
                         {
                             let grid = term.grid();
-                            let last = Column(grid.columns() - 1);
-                            let mut cmd_end = anchor_line;
+                            let breaks = blocks.get(block_id).map_or(0, |b| b.command_breaks);
+                            let cmd_end = crate::view::command_last_row(grid, anchor_line, breaks);
                             let cursor = grid.cursor.point;
-                            while cmd_end < cursor.line
-                                && grid[cmd_end][last].flags.contains(Flags::WRAPLINE)
-                            {
-                                cmd_end = Line(cmd_end.0 + 1);
-                            }
                             let trailing = i32::from(cursor.column.0 == 0);
                             let output_lines =
                                 (cursor.line.0 - cmd_end.0 - trailing).max(0) as usize;

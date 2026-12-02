@@ -1,0 +1,76 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- Preview deliberately uses its own upgrade family and installation directory. -->
+  <Package Name="Koral Preview $(var.DisplayVersion)"
+           Manufacturer="mafuzyk"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="A26305A7-00D9-420C-85E7-BE28A9AD7F4B"
+           Scope="perUser"
+           InstallerVersion="500">
+    <MajorUpgrade DowngradeErrorMessage="A newer Koral Preview is already installed."
+                  Schedule="afterInstallInitialize" />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="KoralIcon.ico" SourceFile="$(var.RepoDir)\assets\koral.ico" />
+    <Property Id="ARPPRODUCTICON" Value="KoralIcon.ico" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Koral Preview">
+          <Component Id="CommandLine" Guid="*">
+            <File Id="KoralExe" Source="$(var.BinDir)\koral.exe" KeyPath="yes" />
+          </Component>
+          <Component Id="DesktopApp" Guid="*">
+            <File Id="KoralGui" Source="$(var.BinDir)\koral-gui.exe" KeyPath="yes" />
+          </Component>
+          <Component Id="License" Guid="*">
+            <File Source="$(var.RepoDir)\LICENSE" KeyPath="yes" />
+          </Component>
+          <Component Id="Documentation" Guid="*">
+            <File Source="$(var.RepoDir)\README.md" KeyPath="yes" />
+          </Component>
+          <Component Id="Terminfo" Guid="*">
+            <File Source="$(var.RepoDir)\assets\xterm-koral.terminfo" KeyPath="yes" />
+          </Component>
+          <Directory Id="ConptyDir" Name="conpty">
+            <Component Id="ConptyDll" Guid="*">
+              <File Source="$(var.BinDir)\conpty\conpty.dll" KeyPath="yes" />
+            </Component>
+            <Component Id="ConptyHost" Guid="*">
+              <File Source="$(var.BinDir)\conpty\OpenConsole.exe" KeyPath="yes" />
+            </Component>
+            <Component Id="ConptyLicense" Guid="*">
+              <File Source="$(var.BinDir)\conpty\CONPTY-LICENSE.txt" KeyPath="yes" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="B44C0C81-62B7-4B4A-97B4-A63E3B8A045F">
+        <Shortcut Id="KoralPreviewShortcut" Name="Koral Preview"
+                  Target="[#KoralGui]" WorkingDirectory="INSTALLFOLDER"
+                  Icon="KoralIcon.ico" IconIndex="0" />
+        <RegistryValue Root="HKCU" Key="Software\mafuzyk\KoralPreview" Name="Shortcut" Value="1" Type="integer" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <Component Directory="INSTALLFOLDER" Id="CliPath" Guid="34985B38-5817-4719-B3E4-3ED7F6833571">
+      <Environment Id="KoralPreviewPath" Name="PATH" Value="[INSTALLFOLDER]"
+                   Action="set" Part="last" Permanent="no" System="no" />
+      <RegistryValue Root="HKCU" Key="Software\mafuzyk\KoralPreview" Name="Path" Value="1" Type="integer" KeyPath="yes" />
+    </Component>
+    <Feature Id="Core" Title="Koral native terminal" Level="1">
+      <ComponentRef Id="CommandLine" />
+      <ComponentRef Id="DesktopApp" />
+      <ComponentRef Id="License" />
+      <ComponentRef Id="Documentation" />
+      <ComponentRef Id="Terminfo" />
+      <ComponentRef Id="ConptyDll" />
+      <ComponentRef Id="ConptyHost" />
+      <ComponentRef Id="ConptyLicense" />
+    </Feature>
+    <Feature Id="Shortcut" Title="Start menu shortcut" Level="1">
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+    <Feature Id="Path" Title="Add CLI to user PATH" Level="2">
+      <ComponentRef Id="CliPath" />
+    </Feature>
+  </Package>
+</Wix>

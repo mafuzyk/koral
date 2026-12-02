@@ -99,16 +99,21 @@ fn log() -> Option<&'static std::fs::File> {
 /// `KORAL_FRAME_LOG=<path>` appends one line per slow frame, so a stutter is
 /// explained by numbers instead of a guess.
 pub fn note(cost: &Cost) {
-    if cost.total < SLOW {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    let all = *ALL.get_or_init(|| std::env::var_os("KORAL_FRAME_LOG_ALL").is_some());
+    if !all && cost.total < SLOW {
         return;
     }
     let Some(mut file) = log() else { return };
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    let now = Instant::now();
+    let stamp = now.duration_since(*ORIGIN.get_or_init(|| now)).as_micros();
     let worst = &cost.worst;
     let _ = writeln!(
         file,
         "frame {:.1}ms grid={:.1} wait={:.1} text={:.1} shape={:.1} prepare={:.1} pictures={:.1} present={:.1} acquire={:.1} \
          lines={} shaped={} glyphs={} fresh={} again={} evicted={} uploads={} worst={}us chars={} spans={} colors={} nonascii={} again_worst={}us \
-         face={} fallback={} codes={}",
+         face={} fallback={} codes={} timestamp_us={}",
         cost.total,
         cost.grid,
         cost.wait,
@@ -137,7 +142,8 @@ pub fn note(cost: &Cost) {
             worst.face.as_str()
         },
         u8::from(worst.fallback),
-        worst.codes
+        worst.codes,
+        stamp
     );
 }
 

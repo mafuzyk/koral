@@ -71,39 +71,48 @@ impl<R: Read + Send + 'static> UnblockedReader<R> {
                         // Either the pipe is closed or the reader is at its EOF.
                         // In any case, we are done.
                         return;
-                    },
+                    }
 
                     Poll::Ready(Ok(_)) => {
                         // Keep reading.
                         continue;
-                    },
+                    }
 
                     Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
                         // We were interrupted; continue.
                         continue;
-                    },
+                    }
 
                     Poll::Ready(Err(e)) => {
                         log::error!("error writing to pipe: {}", e);
                         return;
-                    },
+                    }
 
                     Poll::Pending => {
                         // We are now waiting on the other end to advance. Park the
                         // thread until they do.
                         thread::park();
-                    },
+                    }
                 }
             }
         });
 
-        Self { interest, pipe: reader, first_register: true, _reader: PhantomData }
+        Self {
+            interest,
+            pipe: reader,
+            first_register: true,
+            _reader: PhantomData,
+        }
     }
 
     /// Register interest in the reader.
     pub fn register(&mut self, poller: &Arc<Poller>, event: Event, mode: PollMode) {
         let mut interest = self.interest.interest.lock().unwrap();
-        *interest = Some(Interest { event, poller: poller.clone(), mode });
+        *interest = Some(Interest {
+            event,
+            poller: poller.clone(),
+            mode,
+        });
 
         // Send the event to start off with if we have any data.
         if (!self.pipe.is_empty() && event.readable) || self.first_register {
@@ -122,7 +131,10 @@ impl<R: Read + Send + 'static> UnblockedReader<R> {
     pub fn try_read(&mut self, buf: &mut [u8]) -> usize {
         let waker = Waker::from(self.interest.clone());
 
-        match self.pipe.poll_drain_bytes(&mut Context::from_waker(&waker), buf) {
+        match self
+            .pipe
+            .poll_drain_bytes(&mut Context::from_waker(&waker), buf)
+        {
             Poll::Pending => 0,
             Poll::Ready(n) => n,
         }
@@ -131,7 +143,14 @@ impl<R: Read + Send + 'static> UnblockedReader<R> {
 
 impl<R: Read + Send + 'static> Read for UnblockedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        Ok(self.try_read(buf))
+        let waker = Waker::from(self.interest.clone());
+        match self
+            .pipe
+            .poll_drain_bytes(&mut Context::from_waker(&waker), buf)
+        {
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+            Poll::Ready(n) => Ok(n),
+        }
     }
 }
 
@@ -142,23 +161,70 @@ pub struct UnblockedWriter<W> {
 
     /// The pipe that we are writing to.
     pipe: Writer,
+    failure: Arc<Mutex<WriterFailure>>,
 
     /// We logically own the writer, but we don't actually use it.
     _reader: PhantomData<W>,
 }
 
+type FailureHandler = Box<dyn FnOnce(io::Error) + Send>;
+
+#[derive(Default)]
+struct WriterFailure {
+    error: Option<io::Error>,
+    handler: Option<FailureHandler>,
+    registered: bool,
+}
+
+// piper uses zero to signal EOF as well as forwarding the result of Write.
+// A zero-byte sink write on a nonempty slice is a transport failure, not EOF.
+struct CheckedSink<W>(W);
+
+impl<W: Write> Write for CheckedSink<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        match self.0.write(bytes) {
+            Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+            result => result,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+fn report_failure(state: &Mutex<WriterFailure>, error: io::Error) {
+    let handler = {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        match state.handler.take() {
+            Some(handler) => handler,
+            None => {
+                state.error = Some(error);
+                return;
+            }
+        }
+    };
+    handler(error);
+}
+
 impl<W: Write + Send + 'static> UnblockedWriter<W> {
     /// Spawn a new unblocked writer.
-    pub fn new(mut sink: W, pipe_capacity: usize) -> Self {
+    pub fn new(sink: W, pipe_capacity: usize) -> Self {
         // Create a new pipe.
         let (mut reader, writer) = pipe(pipe_capacity);
         let interest = Arc::new(Registration {
             interest: Mutex::<Option<Interest>>::new(None),
             end: PipeEnd::Writer,
         });
+        let failure = Arc::new(Mutex::new(WriterFailure::default()));
+        let thread_failure = failure.clone();
 
         // Spawn the writer thread.
         spawn_named("alacritty-tty-writer-thread", move || {
+            let mut sink = CheckedSink(sink);
             let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
             let mut context = Context::from_waker(&waker);
 
@@ -166,42 +232,74 @@ impl<W: Write + Send + 'static> UnblockedWriter<W> {
                 // Write from the pipe into the writer.
                 match reader.poll_drain(&mut context, &mut sink) {
                     Poll::Ready(Ok(0)) => {
-                        // Either the pipe is closed or the writer is full.
-                        // In any case, we are done.
+                        // The producer closed the pipe. A sink WriteZero has
+                        // already been converted into an error by CheckedSink.
                         return;
-                    },
+                    }
 
                     Poll::Ready(Ok(_)) => {
                         // Keep writing.
                         continue;
-                    },
+                    }
 
                     Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
                         // We were interrupted; continue.
                         continue;
-                    },
+                    }
 
                     Poll::Ready(Err(e)) => {
                         log::error!("error writing to pipe: {}", e);
+                        report_failure(&thread_failure, e);
                         return;
-                    },
+                    }
 
                     Poll::Pending => {
                         // We are now waiting on the other end to advance. Park the
                         // thread until they do.
                         thread::park();
-                    },
+                    }
                 }
             }
         });
 
-        Self { interest, pipe: writer, _reader: PhantomData }
+        Self {
+            interest,
+            pipe: writer,
+            failure,
+            _reader: PhantomData,
+        }
+    }
+
+    /// Register the owner of this transport's terminal failure notification.
+    /// A failure preceding registration is delivered immediately. The handler
+    /// runs outside the lock and is invoked at most once.
+    pub fn on_failure(&self, handler: impl FnOnce(io::Error) + Send + 'static) {
+        let error = {
+            let mut state = self.failure.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !state.registered,
+                "writer failure handler already registered"
+            );
+            state.registered = true;
+            match state.error.take() {
+                Some(error) => error,
+                None => {
+                    state.handler = Some(Box::new(handler));
+                    return;
+                }
+            }
+        };
+        handler(error);
     }
 
     /// Register interest in the writer.
     pub fn register(&self, poller: &Arc<Poller>, event: Event, mode: PollMode) {
         let mut interest = self.interest.interest.lock().unwrap();
-        *interest = Some(Interest { event, poller: poller.clone(), mode });
+        *interest = Some(Interest {
+            event,
+            poller: poller.clone(),
+            mode,
+        });
 
         // Send the event to start off with if we have room for data.
         if !self.pipe.is_full() && event.writable {
@@ -219,7 +317,10 @@ impl<W: Write + Send + 'static> UnblockedWriter<W> {
     pub fn try_write(&mut self, buf: &[u8]) -> usize {
         let waker = Waker::from(self.interest.clone());
 
-        match self.pipe.poll_fill_bytes(&mut Context::from_waker(&waker), buf) {
+        match self
+            .pipe
+            .poll_fill_bytes(&mut Context::from_waker(&waker), buf)
+        {
             Poll::Pending => 0,
             Poll::Ready(n) => n,
         }
@@ -228,7 +329,14 @@ impl<W: Write + Send + 'static> UnblockedWriter<W> {
 
 impl<W: Write + Send + 'static> Write for UnblockedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        Ok(self.try_write(buf))
+        let waker = Waker::from(self.interest.clone());
+        match self
+            .pipe
+            .poll_fill_bytes(&mut Context::from_waker(&waker), buf)
+        {
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+            Poll::Ready(n) => Ok(n),
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -264,7 +372,10 @@ impl Wake for Registration {
             };
 
             if send_event {
-                interest.poller.post(CompletionPacket::new(interest.event)).ok();
+                interest
+                    .poller
+                    .post(CompletionPacket::new(interest.event))
+                    .ok();
 
                 // Clear the event if we're in oneshot mode.
                 if matches!(interest.mode, PollMode::Oneshot | PollMode::EdgeOneshot) {

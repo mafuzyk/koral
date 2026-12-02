@@ -1,0 +1,7 @@
+# Shell assets are executed on Linux even when the repository was checked out
+# on Windows (including WSL and remote-shell integration).
+/assets/shell/** text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.terminfo text eol=lf
+PKGBUILD text eol=lf

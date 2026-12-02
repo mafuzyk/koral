@@ -1,23 +1,33 @@
 use log::{info, warn};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::{Error, Result};
+use std::fs::{File, OpenOptions};
+use std::io::{Error, Read, Result};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::IntoRawHandle;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 use std::{mem, ptr};
 
-use windows_sys::Win32::Foundation::{HANDLE, S_OK};
+use sha2::{Digest, Sha256};
+use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE, S_OK};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ,
+};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows_sys::core::{HRESULT, PWSTR};
-use windows_sys::{s, w};
 
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT,
-    InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    STARTUPINFOW, UpdateProcThreadAttribute,
 };
 
 use crate::event::{OnResize, WindowSize};
@@ -28,15 +38,8 @@ use crate::tty::windows::{Pty, cmdline, win32_string};
 
 const PIPE_CAPACITY: usize = crate::event_loop::READ_BUFFER_SIZE;
 
-/// Load the pseudoconsole API from conpty.dll if possible, otherwise use the
-/// standard Windows API.
-///
-/// The conpty.dll from the Windows Terminal project
-/// supports loading OpenConsole.exe, which offers many improvements and
-/// bugfixes compared to the standard conpty that ships with Windows.
-///
-/// The conpty.dll and OpenConsole.exe files will be searched in PATH and in
-/// the directory where Alacritty's executable is located.
+/// The system API remains available for unpackaged developer builds.
+/// The official redistributable is pinned and loaded by absolute path only.
 type CreatePseudoConsoleFn =
     unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> HRESULT;
 type ResizePseudoConsoleFn = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
@@ -46,45 +49,143 @@ struct ConptyApi {
     create: CreatePseudoConsoleFn,
     resize: ResizePseudoConsoleFn,
     close: ClosePseudoConsoleFn,
+    _module: Option<RuntimeModule>,
+}
+
+// Microsoft.Windows.Console.ConPTY 1.25.261109001 (win-x64, MIT).
+// Both files must match, including the console host that the DLL will spawn.
+const DLL_SHA256: &str = "e971856f89748dc3b458125e9afdd79b5e9574a7c937676116d3cbbd3b71f492";
+const HOST_SHA256: &str = "b17e48b07ef153b420f0a6e178bacd31fb4c3390e21ae746586213fc0719a775";
+
+struct RuntimeModule {
+    handle: HMODULE,
+    // Deny writes/deletes while the module and its adjacent host are in use.
+    _files: [File; 3],
+}
+
+impl Drop for RuntimeModule {
+    fn drop(&mut self) {
+        unsafe {
+            FreeLibrary(self.handle);
+        }
+    }
+}
+
+fn checked_file(path: &Path, size: u64, expected: &str) -> Result<File> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.len() != size
+    {
+        return Err(Error::other(format!(
+            "invalid pinned ConPTY file: {}",
+            path.display()
+        )));
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.len() != size
+    {
+        return Err(Error::other("ConPTY file changed before opening"));
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    (&mut file).take(size + 1).read_to_end(&mut bytes)?;
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    if bytes.len() as u64 != size || actual != expected {
+        return Err(Error::other(format!(
+            "ConPTY runtime hash mismatch: {}",
+            path.display()
+        )));
+    }
+    Ok(file)
 }
 
 impl ConptyApi {
-    fn new() -> Self {
-        match Self::load_conpty() {
-            Some(conpty) => {
-                info!("Using conpty.dll for pseudoconsole");
-                conpty
-            },
-            None => {
-                // Cannot load conpty.dll - use the standard Windows API.
-                info!("Using Windows API for pseudoconsole");
-                Self {
-                    create: CreatePseudoConsole,
-                    resize: ResizePseudoConsole,
-                    close: ClosePseudoConsole,
-                }
-            },
-        }
-    }
-
-    /// Try loading ConptyApi from conpty.dll library.
-    fn load_conpty() -> Option<Self> {
-        type LoadedFn = unsafe extern "system" fn() -> isize;
-        unsafe {
-            let hmodule = LoadLibraryW(w!("conpty.dll"));
-            if hmodule.is_null() {
-                return None;
+    fn new(runtime: Option<&Path>) -> Result<Self> {
+        if let Some(directory) = runtime {
+            if !directory.is_absolute()
+                || std::fs::symlink_metadata(directory)?.file_attributes()
+                    & FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0
+            {
+                return Err(Error::other(
+                    "ConPTY runtime must be an absolute, non-reparse directory",
+                ));
             }
-            let create_fn = GetProcAddress(hmodule, s!("CreatePseudoConsole"))?;
-            let resize_fn = GetProcAddress(hmodule, s!("ResizePseudoConsole"))?;
-            let close_fn = GetProcAddress(hmodule, s!("ClosePseudoConsole"))?;
-
-            Some(Self {
-                create: mem::transmute::<LoadedFn, CreatePseudoConsoleFn>(create_fn),
-                resize: mem::transmute::<LoadedFn, ResizePseudoConsoleFn>(resize_fn),
-                close: mem::transmute::<LoadedFn, ClosePseudoConsoleFn>(close_fn),
-            })
+            // Hold a directory handle without delete-sharing as well as the
+            // checked files. The runtime is an application-owned directory;
+            // do not load adjacent arbitrary DLLs via loader search paths.
+            let dir = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(directory)?;
+            let meta = dir.metadata()?;
+            if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(Error::other("ConPTY directory changed before opening"));
+            }
+            let dll = directory.join("conpty.dll");
+            let host = directory.join("OpenConsole.exe");
+            let files = [
+                dir,
+                checked_file(&dll, 119608, DLL_SHA256)?,
+                checked_file(&host, 1089336, HOST_SHA256)?,
+            ];
+            let handle = unsafe {
+                LoadLibraryExW(
+                    win32_string(&dll).as_ptr(),
+                    ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            if handle.is_null() {
+                return Err(Error::last_os_error());
+            }
+            let module = RuntimeModule {
+                handle,
+                _files: files,
+            };
+            let symbol = |name: &[u8]| unsafe {
+                GetProcAddress(handle, name.as_ptr())
+                    .ok_or_else(|| Error::other("missing pinned ConPTY export"))
+            };
+            let create = unsafe {
+                mem::transmute::<_, CreatePseudoConsoleFn>(symbol(b"ConptyCreatePseudoConsole\0")?)
+            };
+            let resize = unsafe {
+                mem::transmute::<_, ResizePseudoConsoleFn>(symbol(b"ConptyResizePseudoConsole\0")?)
+            };
+            let close = unsafe {
+                mem::transmute::<_, ClosePseudoConsoleFn>(symbol(b"ConptyClosePseudoConsole\0")?)
+            };
+            info!("Using pinned Microsoft ConPTY 1.25.261109001");
+            return Ok(Self {
+                create,
+                resize,
+                close,
+                _module: Some(module),
+            });
         }
+        info!("Using Windows API for pseudoconsole");
+        Ok(Self {
+            create: CreatePseudoConsole,
+            resize: ResizePseudoConsole,
+            close: ClosePseudoConsole,
+            _module: None,
+        })
+    }
+}
+
+struct AttributeList(Box<[usize]>);
+impl Drop for AttributeList {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) }
     }
 }
 
@@ -108,7 +209,7 @@ impl Drop for Conpty {
 unsafe impl Send for Conpty {}
 
 pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
-    let api = ConptyApi::new();
+    let api = ConptyApi::new(config.conpty_runtime.as_deref())?;
     let mut pty_handle: HPCON = 0;
 
     // Passing 0 as the size parameter allows the "system default" buffer
@@ -122,14 +223,27 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
     let result = unsafe {
         (api.create)(
             window_size.into(),
-            conin_pty_handle.into_raw_handle() as HANDLE,
-            conout_pty_handle.into_raw_handle() as HANDLE,
+            conin_pty_handle.as_raw_handle() as HANDLE,
+            conout_pty_handle.as_raw_handle() as HANDLE,
             0,
             &mut pty_handle as *mut _,
         )
     };
 
-    assert_eq!(result, S_OK);
+    if result != S_OK {
+        return Err(Error::other(format!(
+            "CreatePseudoConsole failed: HRESULT {result:#x}"
+        )));
+    }
+    // The pseudoconsole owns its duplicates, not these caller handles.
+    drop(conin_pty_handle);
+    drop(conout_pty_handle);
+    let conin = UnblockedWriter::new(conin, PIPE_CAPACITY);
+    let conout = UnblockedReader::new(conout, PIPE_CAPACITY);
+    let conpty = Conpty {
+        handle: pty_handle,
+        api,
+    };
 
     let mut success;
 
@@ -158,18 +272,8 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
         }
     }
 
-    let mut attr_list: Box<[u8]> = vec![0; size].into_boxed_slice();
-
-    // Set startup info's attribute list & initialize it
-    //
-    // Lint failure is spurious; it's because winapi's definition of PROC_THREAD_ATTRIBUTE_LIST
-    // implies it is one pointer in size (32 or 64 bits) but really this is just a dummy value.
-    // Casting a *mut u8 (pointer to 8 bit type) might therefore not be aligned correctly in
-    // the compiler's eyes.
-    #[allow(clippy::cast_ptr_alignment)]
-    {
-        startup_info_ex.lpAttributeList = attr_list.as_mut_ptr() as _;
-    }
+    let mut attr_list = vec![0usize; size.div_ceil(mem::size_of::<usize>())].into_boxed_slice();
+    startup_info_ex.lpAttributeList = attr_list.as_mut_ptr().cast();
 
     unsafe {
         success = InitializeProcThreadAttributeList(
@@ -183,6 +287,8 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
             return Err(Error::last_os_error());
         }
     }
+    // Initialized lists require explicit deletion before their storage is freed.
+    let _attribute_list = AttributeList(attr_list);
 
     // Set thread attribute list's Pseudo Console to the specified ConPTY.
     unsafe {
@@ -202,7 +308,7 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
     }
 
     // Prepare child process creation arguments.
-    let cmdline = win32_string(&cmdline(config));
+    let mut cmdline = win32_string(&cmdline(config));
     let cwd = config.working_directory.as_ref().map(win32_string);
     let mut creation_flags = EXTENDED_STARTUPINFO_PRESENT;
     let custom_env_block = convert_custom_env(&config.env);
@@ -210,7 +316,7 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
         Some(custom_env_block) => {
             creation_flags |= CREATE_UNICODE_ENVIRONMENT;
             custom_env_block.as_ptr() as *mut std::ffi::c_void
-        },
+        }
         None => ptr::null_mut(),
     };
 
@@ -218,7 +324,7 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
     unsafe {
         success = CreateProcessW(
             ptr::null(),
-            cmdline.as_ptr() as PWSTR,
+            cmdline.as_mut_ptr() as PWSTR,
             ptr::null_mut(),
             ptr::null_mut(),
             false as i32,
@@ -234,11 +340,10 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
         }
     }
 
-    let conin = UnblockedWriter::new(conin, PIPE_CAPACITY);
-    let conout = UnblockedReader::new(conout, PIPE_CAPACITY);
-
-    let child_watcher = ChildExitWatcher::new(proc_info.hProcess)?;
-    let conpty = Conpty { handle: pty_handle as HPCON, api };
+    // SAFETY: CreateProcessW returned two newly owned handles.
+    let process = unsafe { OwnedHandle::from_raw_handle(proc_info.hProcess) };
+    let _thread = unsafe { OwnedHandle::from_raw_handle(proc_info.hThread) };
+    let child_watcher = ChildExitWatcher::new(process.as_raw_handle())?;
 
     Ok(Pty::new(conpty, conout, conin, child_watcher))
 }
@@ -303,7 +408,9 @@ fn add_windows_env_key_value_to_block(block: &mut Vec<u16>, key: &OsStr, value: 
 impl OnResize for Conpty {
     fn on_resize(&mut self, window_size: WindowSize) {
         let result = unsafe { (self.api.resize)(self.handle, window_size.into()) };
-        assert_eq!(result, S_OK);
+        if result != S_OK {
+            warn!("ResizePseudoConsole failed: HRESULT {result:#x}");
+        }
     }
 }
 
@@ -311,6 +418,9 @@ impl From<WindowSize> for COORD {
     fn from(window_size: WindowSize) -> Self {
         let lines = window_size.num_lines;
         let columns = window_size.num_cols;
-        COORD { X: columns as i16, Y: lines as i16 }
+        COORD {
+            X: columns as i16,
+            Y: lines as i16,
+        }
     }
 }

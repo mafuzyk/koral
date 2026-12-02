@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -59,8 +60,13 @@ fn save_load_and_list_round_trips_nested_splits_and_0600_mode() {
     };
 
     let path = save(&dir, &session).unwrap();
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    // Repeated save must replace the existing destination atomically.
+    assert_eq!(save(&dir, &session).unwrap(), path);
     assert_eq!(load(&dir, "dev-env_1").unwrap(), session);
     assert_eq!(list(&dir).unwrap(), vec!["dev-env_1".to_string()]);
 
@@ -100,4 +106,13 @@ fn rejects_unsafe_session_names_and_corrupt_json() {
         tabs: vec![],
     });
     assert_eq!(decode_json(&round).unwrap().name, "a.b");
+}
+
+#[cfg(windows)]
+#[test]
+fn rejects_reserved_dos_devices_even_with_extensions() {
+    for bad in ["CON", "nul.json", "AuX", "PRN", "COM1", "lpt9.txt"] {
+        assert!(validate_name(bad).is_err(), "{bad}");
+    }
+    assert!(validate_name("console").is_ok());
 }

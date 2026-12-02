@@ -93,6 +93,107 @@ fn confirmed_notifications_keep_the_same_spacing_as_allowed_ones() {
 }
 
 #[test]
+fn background_notice_waits_for_focus_before_allowing_confirmation() {
+    let start = Instant::now();
+    let mut notifier = Notifier::new(PermissionPolicy::Ask);
+    assert_eq!(
+        notifier.notify_with_focus(notice("background"), start, false),
+        Decision::Confirm
+    );
+    assert_eq!(
+        notifier.confirmation_due(),
+        Some(start + Duration::from_secs(60))
+    );
+    let focused = start + Duration::from_secs(10);
+    assert_eq!(notifier.confirm(focused), None);
+    assert!(notifier.take_ready_notice(focused).is_none());
+    notifier.notice_focus_gained(focused);
+    assert_eq!(
+        notifier.confirmation_due(),
+        Some(focused + Duration::from_secs(15))
+    );
+    notifier.notice_focus_gained(focused + Duration::from_secs(5));
+    assert_eq!(
+        notifier.confirmation_due(),
+        Some(focused + Duration::from_secs(15))
+    );
+    assert_eq!(
+        notifier.confirm(focused + Duration::from_secs(14)),
+        Some(Decision::Performed)
+    );
+    assert_eq!(
+        notifier.take_ready_notice(focused + Duration::from_secs(14)),
+        Some(notice("background"))
+    );
+}
+
+#[test]
+fn background_notice_cannot_be_revived_by_late_focus() {
+    let start = Instant::now();
+    let mut notifier = Notifier::new(PermissionPolicy::Ask);
+    notifier.notify_with_focus(notice("expired"), start, false);
+    notifier.notice_focus_gained(start + Duration::from_secs(60));
+    assert!(notifier.take_confirmation().is_none());
+    assert_eq!(notifier.confirm(start + Duration::from_secs(60)), None);
+    assert!(
+        notifier
+            .take_ready_notice(start + Duration::from_secs(60))
+            .is_none()
+    );
+}
+
+#[test]
+fn notice_deadline_is_bounded_and_policy_change_clears_pending() {
+    let start = Instant::now();
+    let mut notifier = Notifier::new(PermissionPolicy::Ask);
+    notifier.notify_with_focus(notice("late"), start, false);
+    notifier.notice_focus_gained(start + Duration::from_secs(55));
+    assert_eq!(
+        notifier.confirmation_due(),
+        Some(start + Duration::from_secs(60))
+    );
+    assert_eq!(
+        notifier.confirm(start + Duration::from_secs(60)),
+        Some(Decision::Denied)
+    );
+    assert!(
+        notifier
+            .take_ready_notice(start + Duration::from_secs(60))
+            .is_none()
+    );
+    let next = start + Duration::from_secs(61);
+    notifier.notify_with_focus(notice("pending"), next, false);
+    assert_eq!(
+        notifier.notify_with_focus(notice("replacement"), next, false),
+        Decision::Denied
+    );
+    notifier.set_policies(PermissionPolicy::Ask, PermissionPolicy::Deny);
+    notifier.notice_focus_gained(next);
+    assert!(notifier.take_confirmation().is_none());
+    assert!(notifier.take_ready_notice(next).is_none());
+}
+
+#[test]
+fn focus_changes_do_not_extend_clipboard_consent() {
+    let start = Instant::now();
+    let mut notifier = Notifier::new(PermissionPolicy::Ask);
+    assert_eq!(
+        notifier.clipboard_write("secret".into(), start),
+        Decision::Confirm
+    );
+    notifier.notice_focus_gained(start + Duration::from_secs(2));
+    assert_eq!(
+        notifier.confirmation_due(),
+        Some(start + Duration::from_secs(3))
+    );
+    assert_eq!(
+        notifier.confirm(start + Duration::from_secs(3)),
+        Some(Decision::Denied)
+    );
+    assert!(notifier.take_ready_text().is_none());
+}
+
+#[test]
 fn a_single_allowed_notice_is_shown_after_the_spacing_passes() {
     let start = Instant::now();
     let mut notifier = Notifier::new(PermissionPolicy::Allow);

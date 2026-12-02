@@ -123,7 +123,28 @@ fn command_end_without_a_status_is_valid() {
 fn cwd_mark_decodes_the_path_and_drops_the_host() {
     assert_eq!(
         scan(&[b"\x1b]7;file://cachyos/home/mafu/meu%20site\x1b\\"]),
-        vec![Out::Mark(Mark::Cwd("/home/mafu/meu site".to_string()))]
+        vec![Out::Mark(Mark::Cwd(if cfg!(windows) {
+            "//cachyos/home/mafu/meu site".into()
+        } else {
+            "/home/mafu/meu site".into()
+        }))]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn cwd_mark_decodes_windows_drive_paths() {
+    assert_eq!(
+        scan(&[b"\x1b]7;file:///C:/Users/a%20b\x07"]),
+        vec![Out::Mark(Mark::Cwd("C:/Users/a b".into()))]
+    );
+    assert_eq!(
+        scan(&[b"\x1b]7;file://localhost/E:/Projetos\x07"]),
+        vec![Out::Mark(Mark::Cwd("E:/Projetos".into()))]
+    );
+    assert_eq!(
+        scan(&[b"\x1b]7;file://localhost/share/a%20b\x07"]),
+        vec![Out::Mark(Mark::Cwd("//localhost/share/a b".into()))]
     );
 }
 

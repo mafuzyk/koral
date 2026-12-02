@@ -6,6 +6,83 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Dates use
 `YYYY-MM-DD`; an unreleased section carries the `Unreleased` marker instead of a date.
 
+## [2.0.0-alpha.5] - 2026-12-02
+
+First public native Windows x64 preview. Linux x64 remains available in
+this prerelease; Koral 1.2.1 remains the stable release.
+
+- Native Windows ConPTY backend, GUI launcher, Windows PowerShell and
+  PowerShell 7 session integration, and CMD passthrough.
+- Local-only Named Pipes with protected DACL, SID/session/integrity verification,
+  framed and bounded requests, concurrent clients and cancellable I/O.
+- Platform paths, atomic persistence, private session directories, native
+  clipboard, configuration watching, font discovery and Windows desktop links
+  and notifications. Linux-specific integrations remain separate.
+- Windows CI matrix and unsigned isolated preview ZIP/MSI packaging, Winget
+  manifest generator, repeatable GUI/IPC smoke and performance harnesses.
+- Bounded Windows PTY FIFO with explicit input rejection and control reserve;
+  verified recovery under native child backpressure. Hardened Windows file
+  URI handling, smoke shutdown gates and stale-build packaging rejection.
+- Pinned Microsoft ConPTY redistributable preserves Kitty APC graphics;
+  real transport tests cover image layout and animation. Native Windows
+  packages include the verified runtime and its license.
+- LF checkout rules for Unix shell integration and executable scripts;
+  Arch WSL2 regression testing without requiring WSL for Windows users.
+- Bash, Zsh and Fish emit bounded URL-encoded command metadata; Bash
+  respects history exclusions. PowerShell distinguishes new script failures
+  from stale native exit codes. Command block folding and output reuse now
+  account for explicit continuation lines as well as soft wraps.
+- Reuse uniquely owned row projection buffers without mutating shared frame
+  snapshots, and eliminate redundant header scans during folded projection.
+- Supply accessibility TextRun character boundaries, line separation and
+  word starts; retain combining marks and omit wide-character spacer cells
+  in the accessible viewport transcript.
+- Verify extracted portable archives against snapshot file hashes, serialize
+  build and packaging operations, and retain local validation receipts.
+  Add isolated Linux preview packaging and actual keyboard interaction fixtures.
+- Windows initializes DX12 first, with DirectComposition for window alpha,
+  and falls back to normal wgpu adapter selection on initialization failure.
+  Explicit backend overrides remain available. Linux adapter selection is unchanged.
+- Prevent terminal glyphs and images from bleeding through the modal block diff.
+- Retry native clipboard initialization and report failed reads/writes;
+  Windows PRIMARY selection is independent of the system clipboard.
+- Deterministic ordinal source manifests across PowerShell versions, actual
+  desktop mouse/selection/consent fixtures, visible-output timing, and a
+  manual real-token IPC acceptance harness.
+- Local development version 2.0.0-alpha.3 for distinct-version upgrade
+  testing; derive isolated Linux preview package version from the executable.
+  Published stable and nightly recipes remain unchanged.
+- Windows preview validation is ongoing; complete protocol/desktop parity
+  and release gates have not yet been satisfied.
+- Local alpha.4: propagate asynchronous ConPTY writer failures immediately,
+  preserve the OS error, reject later admissions, distinguish normal close
+  and nonempty zero writes, and avoid probing the underlying sink with empty
+  slices. This is not a downstream consumption acknowledgement or a claim
+  that ConPTY memory use is bounded by Koral's FIFO.
+- Retain CI validation diagnostics, pin preview toolchains, distinguish MSI
+  mechanics from semantic upgrades, and validate Arch package content and
+  metadata. The legacy Linux-only publication workflow requires explicit
+   authorization and cannot publish 2.x.
+- Treat failed surface configuration as a graphics initialization failure;
+  try DX12 HWND after automatic DirectComposition initialization fails, then
+  normal adapter selection. Respect explicit overrides, preserve opaque
+   background colours, and return failure status for fatal startup errors.
+   The Windows desktop launcher shows a native error dialog with the log
+   path when a window or the renderer cannot start.
+  Observe device-loss callbacks during surface initialization and stop retries
+  after reported surface-configuration memory exhaustion.
+- Local alpha.5 addresses operator findings from the frozen alpha.4 preview:
+  background notification consent requests signal attention and retain a bounded
+  confirmation window until focus, without weakening clipboard consent or
+  changing existing policy defaults. Keep the trusted consent banner above
+  terminal text and images.
+- Embed the official multi-resolution icon and version metadata in native
+  Windows executables, use the icon for window/taskbar/tray and MSI metadata.
+  Windows SDK resource compilation is build-time only.
+- Avoid drawing block status/duration over wrapped command text, and separate
+  scrollbar/minimap hit and drawing lanes from the terminal grid.
+  Alpha.4 local certification is historical; alpha.5 requires its own evidence.
+
 ## [2.0.0-alpha.2] - 2026-11-26
 
 ### Fixed

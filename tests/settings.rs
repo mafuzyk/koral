@@ -67,7 +67,13 @@ fn picking_font() -> Settings {
         fonts: fonts(),
         ..on("font")
     };
-    settings.handle(Command::Confirm, &Config::default());
+    settings.handle(
+        Command::Confirm,
+        &Config {
+            font: "IosevkaTerm Nerd Font Mono".into(),
+            ..Config::default()
+        },
+    );
     settings
 }
 

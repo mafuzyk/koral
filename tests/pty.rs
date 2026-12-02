@@ -1,4 +1,6 @@
-use std::io::{self, ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{self, ErrorKind, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
@@ -7,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::WindowSize;
 use alacritty_terminal::tty::{self, Options, Pty, Shell};
-use koral::pty::{device_reply, drain, pump, term_config_with, write_loop};
+#[cfg(unix)]
+use koral::pty::write_loop;
+use koral::pty::{device_reply, drain, pump, term_config_with};
 use polling::Poller;
 
 #[test]
@@ -20,6 +24,7 @@ fn other_replies_pass_through() {
     assert_eq!(device_reply("\x1b[0n".to_string()), "\x1b[0n");
 }
 
+#[cfg(unix)]
 fn shell(command: &str) -> Pty {
     let options = Options {
         shell: Some(Shell::new(
@@ -39,6 +44,7 @@ fn shell(command: &str) -> Pty {
 
 /// The job survives the shell, so the master never reaches EOF: only the child exit can end the tab.
 #[test]
+#[cfg(unix)]
 fn the_shell_exit_ends_the_tab_while_a_background_job_lingers() {
     let pty = Arc::new(Mutex::new(shell("trap '' HUP; sleep 5 & exit 7")));
     let poller = Arc::new(Poller::new().expect("a poller"));
@@ -59,6 +65,7 @@ fn the_shell_exit_ends_the_tab_while_a_background_job_lingers() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_blocked_writer_stops_when_the_tab_closes() {
     // Raw mode stops the line discipline from draining or echoing what nobody reads.
     let pty = shell("stty raw -echo; sleep 5");
@@ -101,6 +108,7 @@ fn a_blocked_writer_stops_when_the_tab_closes() {
 
 /// Closing a tab must release the reader, or the PTY outlives the tab and the shell is never hung up.
 #[test]
+#[cfg(unix)]
 fn a_closed_tab_releases_the_reader() {
     let pty = Arc::new(Mutex::new(shell("sleep 5")));
     let poller = Arc::new(Poller::new().expect("a poller"));
@@ -122,6 +130,117 @@ fn a_closed_tab_releases_the_reader() {
     finished
         .recv_timeout(Duration::from_secs(2))
         .expect("the reader must stop once the tab is gone");
+}
+
+#[cfg(windows)]
+fn windows_pty(program: String, args: Vec<String>) -> Pty {
+    let options = Options {
+        shell: Some(Shell::new(program, args)),
+        escape_args: true,
+        ..Options::default()
+    };
+    tty::new(
+        &options,
+        WindowSize {
+            num_lines: 24,
+            num_cols: 80,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        7,
+    )
+    .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn conpty_waits_when_idle_accepts_input_resizes_and_exits() {
+    use alacritty_terminal::event::OnResize;
+    use koral::pty::{WindowsInputQueue, write_loop_windows};
+    let pty = Arc::new(Mutex::new(windows_pty(
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()),
+        vec!["/d".into(), "/q".into()],
+    )));
+    let poller = Arc::new(Poller::new().unwrap());
+    let closed = Arc::new(AtomicBool::new(false));
+    let input = WindowsInputQueue::default();
+    let inbox = input.clone();
+    let (result, done) = channel();
+    let reader = pty.clone();
+    let (wake, flag) = (poller.clone(), closed.clone());
+    let reader_thread = thread::spawn(move || {
+        let mut output = Vec::new();
+        let status = pump(&reader, &wake, &flag, |part| {
+            if let Some(chunks) = part {
+                for chunk in chunks {
+                    output.extend_from_slice(chunk);
+                }
+            }
+        });
+        let _ = result.send((status.and_then(|s| s.code()), output));
+    });
+    let (writer, flag) = (pty.clone(), closed.clone());
+    let writer_thread = thread::spawn(move || write_loop_windows(writer, inbox, flag));
+    thread::sleep(Duration::from_millis(400));
+    assert!(done.try_recv().is_err(), "idle must not be EOF");
+    pty.lock().unwrap().on_resize(WindowSize {
+        num_lines: 30,
+        num_cols: 100,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    input
+        .send(b"echo KORAL_CONPTY_CONFIRMED\r\nexit 7\r\n".to_vec())
+        .unwrap();
+    let observed = done.recv_timeout(Duration::from_secs(10));
+    closed.store(true, Ordering::Release);
+    let _ = poller.notify();
+    drop(input);
+    let _ = writer_thread.join().unwrap();
+    reader_thread.join().unwrap();
+    let (code, output) = observed.expect("child must respond and exit");
+    assert_eq!(code, Some(7), "{:?}", String::from_utf8_lossy(&output));
+    assert!(String::from_utf8_lossy(&output).contains("KORAL_CONPTY_CONFIRMED"));
+}
+
+#[cfg(windows)]
+#[test]
+fn conpty_cancel_releases_reader_and_writer_under_load() {
+    use koral::pty::{WindowsInputQueue, write_loop_windows};
+    let program = std::env::var("SystemRoot").unwrap()
+        + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    let pty = Arc::new(Mutex::new(windows_pty(
+        program,
+        vec![
+            "-NoProfile".into(),
+            "-Command".into(),
+            "Start-Sleep -Seconds 30".into(),
+        ],
+    )));
+    let poller = Arc::new(Poller::new().unwrap());
+    let closed = Arc::new(AtomicBool::new(false));
+    let input = WindowsInputQueue::default();
+    let inbox = input.clone();
+    let (done, finished) = channel();
+    let (reader, wake, flag) = (pty.clone(), poller.clone(), closed.clone());
+    thread::spawn(move || {
+        pump(&reader, &wake, &flag, |_| {});
+        let _ = done.send(());
+    });
+    let (writer, flag) = (pty.clone(), closed.clone());
+    let writer_thread = thread::spawn(move || write_loop_windows(writer, inbox, flag));
+    input.send(vec![b'x'; 1 << 20]).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    closed.store(true, Ordering::Release);
+    let _ = poller.notify();
+    drop(input);
+    finished
+        .recv_timeout(Duration::from_secs(3))
+        .expect("reader stops on close");
+    writer_thread.join().unwrap().unwrap();
+    drop(pty);
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]

@@ -1,0 +1,169 @@
+name: Windows preview validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      previous_run:
+        description: 'Optional approved prior workflow run ID for semantic MSI upgrade'
+        type: string
+      previous_msi_sha256:
+        description: 'Expected SHA-256 of the approved previous MSI'
+        type: string
+      candidate_msi_version:
+        description: 'Monotonic three-part MSI ProductVersion (build component > 0)'
+        type: string
+        default: '2.0.7'
+  push:
+    branches: [development/koral-2.0-cross-platform]
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'vendor/**'
+      - 'assets/**'
+      - 'scripts/**'
+      - 'packaging/windows/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.gitattributes'
+      - 'README.md'
+      - 'LICENSE'
+      - '.github/workflows/windows-preview.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  windows-preview:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: '1.100.1'
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+      - name: Build both native executables from verified snapshot
+        run: ./scripts/build-windows-snapshot.ps1
+      - name: Verify entire release snapshot with shipped runtime
+        run: |
+          $receipt = Get-Content target/windows-build/receipt.json -Raw | ConvertFrom-Json
+          $root = (Resolve-Path "target/windows-build/snapshots/$($receipt.buildId)").Path
+          $env:KORAL_TEST_CONPTY_RUNTIME = Join-Path $root 'artifacts/conpty'
+          $env:KORAL_REQUIRE_KITTY_TRANSPORT = '1'
+          Push-Location (Join-Path $root 'source')
+          try {
+            cargo fmt --check
+            if ($LASTEXITCODE -ne 0) { throw 'Snapshot formatting gate failed' }
+            cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets --features windows-gui --target-dir "$env:GITHUB_WORKSPACE/target/windows-build/cargo-cache" -- -D warnings 2>&1 | Tee-Object -FilePath "$root/clippy.log"
+            if ($LASTEXITCODE -ne 0) { throw 'Snapshot Clippy gate failed' }
+            cargo test --locked --release --target x86_64-pc-windows-msvc --features windows-gui --target-dir "$env:GITHUB_WORKSPACE/target/windows-build/cargo-cache" --no-fail-fast 2>&1 | Tee-Object -FilePath "$root/tests-release.log"
+            if ($LASTEXITCODE -ne 0) { throw 'Snapshot release suite failed' }
+            $env:KORAL_TEST_POWERSHELL = (Get-Command pwsh).Source
+            cargo test --locked --release --target x86_64-pc-windows-msvc --features windows-gui --target-dir "$env:GITHUB_WORKSPACE/target/windows-build/cargo-cache" --test shell live_windows_powershell 2>&1 | Tee-Object -FilePath "$root/tests-powershell7.log"
+            if ($LASTEXITCODE -ne 0) { throw 'PowerShell 7 integration failed' }
+          } finally { Pop-Location }
+      - name: Get pinned WiX build tool (workspace only)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $directory = 'target/packaging-tools/wix-6.0.2'
+          New-Item -ItemType Directory -Force $directory | Out-Null
+          $package = Join-Path $directory 'wix.6.0.2.nupkg'
+          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/wix/6.0.2/wix.6.0.2.nupkg' -OutFile $package
+          $expected = 'B4536ECE74DC7EA01D5C809813456914F650D02607A70FEEC0875742D34756514673016659317788410BC54D47AEBA1B131F1367ACCC7F2AE81BD07FE43560E6'
+          if ((Get-FileHash $package -Algorithm SHA512).Hash -ne $expected) { throw 'WiX checksum mismatch' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path $package).Path,(Join-Path (Resolve-Path $directory).Path 'extracted'))
+          $wix = (Get-ChildItem "$directory/extracted/tools" -Recurse -Filter wix.dll | Select-Object -First 1).FullName
+          "WIX_DLL=$wix" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Package and validate MSI mechanics (same application version)
+        env:
+          CANDIDATE_MSI_VERSION: ${{ inputs.candidate_msi_version || '2.0.7' }}
+        run: |
+          ./scripts/test-preview-version.ps1
+          if ($env:CANDIDATE_MSI_VERSION -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid MSI version' }
+          $version = [version]$env:CANDIDATE_MSI_VERSION
+          if ($version.Major -gt 255 -or $version.Minor -gt 255 -or $version.Build -lt 1 -or $version.Build -gt 65535) { throw 'MSI version out of range' }
+          $mechanics = [version]::new($version.Major,$version.Minor,($version.Build-1))
+          ./scripts/package-windows.ps1 -WixDll $env:WIX_DLL -MsiVersion $mechanics.ToString() -OutputDir target/dist/windows-mechanics-test
+          ./scripts/package-windows.ps1 -WixDll $env:WIX_DLL -MsiVersion $version.ToString()
+          $first = (Get-ChildItem target/dist/windows-mechanics-test/*.msi | Select-Object -First 1).FullName
+          $next = (Get-ChildItem target/dist/windows/*.msi | Select-Object -First 1).FullName
+          ./scripts/test-windows-installer.ps1 -Msi $first -UpgradeMsi $next
+      - name: Execute extracted portable package
+        run: |
+          . ./scripts/windows-source-snapshot.ps1
+          $packages = @(Get-ChildItem target/dist/windows/*.zip)
+          if ($packages.Count -ne 1) { throw 'Portable archive absent or ambiguous' }
+          $provenance = Get-Content target/dist/windows/provenance.json -Raw | ConvertFrom-Json
+          $zipHash = (Get-FileHash -LiteralPath $packages[0].FullName).Hash
+          $expected = @($provenance.artifacts | Where-Object file -ceq $packages[0].Name)
+          if ($expected.Count -ne 1 -or $expected[0].sha256 -ne $zipHash) { throw 'Portable archive hash mismatch' }
+          $directory = 'target/portable-ci/extracted'
+          Expand-Archive -LiteralPath $packages[0].FullName -DestinationPath $directory
+          Assert-SnapshotFiles (Resolve-Path $directory).Path $provenance.portableFiles
+          ./scripts/smoke-windows.ps1 -BinDir $directory -EvidenceDir target/portable-ci/smoke
+          $smoke = Get-Content target/portable-ci/smoke/result.json -Raw | ConvertFrom-Json
+          $gui = @($provenance.executableHashes | Where-Object file -ceq 'koral-gui.exe')
+          if ($gui.Count -ne 1 -or $smoke.result -ne 'PASS' -or !$smoke.shutdownVerified -or $smoke.executableSha256 -ne $gui[0].sha256) { throw 'Extracted executable smoke mismatch' }
+          [ordered]@{result='PASS';zipSha256=$zipHash;guiSha256=$smoke.executableSha256;smokeSha256=(Get-FileHash target/portable-ci/smoke/result.json).Hash;buildId=$provenance.buildId} | ConvertTo-Json | Set-Content target/portable-ci/result.json
+      - name: Semantic upgrade from explicitly approved previous artifact
+        if: github.event_name == 'workflow_dispatch' && (inputs.previous_run != '' || inputs.previous_msi_sha256 != '')
+        env:
+          PREVIOUS_RUN: ${{ inputs.previous_run }}
+          PREVIOUS_SHA: ${{ inputs.previous_msi_sha256 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:PREVIOUS_RUN -notmatch '^\d+$' -or $env:PREVIOUS_SHA -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'Both an approved run ID and MSI SHA-256 are required'
+          }
+          gh run download $env:PREVIOUS_RUN --repo $env:GITHUB_REPOSITORY --name koral-windows-x64-preview --dir target/approved-previous
+          if ($LASTEXITCODE -ne 0) { throw 'Prior artifact download failed' }
+          $previous = @(Get-ChildItem target/approved-previous -Recurse -Filter '*.msi' -File | Where-Object { (Get-FileHash -LiteralPath $_.FullName).Hash -eq $env:PREVIOUS_SHA })
+          if ($previous.Count -ne 1) { throw 'Approved prior MSI absent or ambiguous' }
+          $next = @(Get-ChildItem target/dist/windows/*.msi)
+          if ($next.Count -ne 1) { throw 'Candidate MSI absent or ambiguous' }
+          ./scripts/test-windows-installer.ps1 -Msi $previous[0].FullName -UpgradeMsi $next[0].FullName -LegacyFirst -RequireDifferentBinaries -RequireDifferentApplicationVersions -VerifyPreservation -PreviousRunId $env:PREVIOUS_RUN -ExpectedPreviousMsiSha256 $env:PREVIOUS_SHA -EvidenceDir target/installer-semantic-test
+      - name: Retain unsigned preview artifacts (no release publication)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: koral-windows-x64-preview
+          path: |
+            target/dist/windows/*.msi
+            target/dist/windows/*.zip
+            target/dist/windows/SHA256SUMS
+            target/dist/windows/SOURCE-SHA256SUMS
+            target/dist/windows/BUILD-RECEIPT.json
+            target/dist/windows/provenance.json
+            target/installer-test/result.json
+            target/installer-semantic-test/result.json
+            target/portable-ci/result.json
+            target/portable-ci/smoke/result.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain validation diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: koral-windows-validation-logs
+          path: |
+            target/windows-build/receipt.json
+            target/windows-build/snapshots/*/receipt.json
+            target/windows-build/snapshots/*/SOURCE-SHA256SUMS
+            target/windows-build/snapshots/*/*.log
+            target/installer-test/*.log
+            target/installer-test/result.json
+            target/installer-semantic-test/*.log
+            target/installer-semantic-test/result.json
+            target/portable-ci/result.json
+            target/portable-ci/smoke/result.json
+          if-no-files-found: warn
+          retention-days: 14

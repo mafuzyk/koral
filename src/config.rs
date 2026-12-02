@@ -318,14 +318,19 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            font: "IosevkaTerm Nerd Font Mono".to_string(),
+            font: if cfg!(windows) {
+                "Consolas"
+            } else {
+                "IosevkaTerm Nerd Font Mono"
+            }
+            .to_string(),
             font_size: 13.5,
             opacity: 0.8,
             padding: 8.0,
             shell: None,
             shell_integration: true,
             matugen: false,
-            window_decorations: false,
+            window_decorations: cfg!(windows),
             tab_bar: TabBarMode::Always,
             cursor_shape: CursorShapeConfig::Block,
             cursor_blink: true,
@@ -364,9 +369,7 @@ impl Config {
 }
 
 pub fn home() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    crate::platform::config_root()
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -374,6 +377,9 @@ pub fn path() -> Option<PathBuf> {
 }
 
 pub fn log_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return Some(crate::platform::local_root()?.join("koral.log"));
+    #[cfg(not(windows))]
     Some(home()?.join("koral/koral.log"))
 }
 
@@ -529,12 +535,7 @@ pub fn migrate(dir: &std::path::Path) -> std::io::Result<Option<PathBuf>> {
 
 /// Replaces the file in one step, so a crash mid-write cannot lose the config.
 pub fn save(path: &std::path::Path, source: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("conf.tmp");
-    std::fs::write(&temporary, source)?;
-    std::fs::rename(&temporary, path)
+    crate::platform::atomic_write(path, source.as_bytes(), false)
 }
 
 /// Bad statements are reported and skipped: a typo must not stop the terminal.

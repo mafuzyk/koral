@@ -4,5 +4,8 @@
 /packaging/src/
 /packaging/pkg/
 /aur-koral/
-/docs/
+/docs/*
+!/docs/IMPLEMENTATION_PLAN_2.0.md
+!/docs/WINDOWS_PREVIEW_VALIDATION.md
+!/docs/COMPATIBILITY.md
 __pycache__/

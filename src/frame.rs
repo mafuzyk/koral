@@ -136,9 +136,31 @@ impl PaneLayout {
     }
 
     pub fn columns(&self) -> usize {
-        (((self.width - self.padding * self.scale * 2.0 - self.gutter()) / self.cell.width)
-            as usize)
+        (((self.width - self.padding * self.scale - self.right_reserve() - self.gutter())
+            / self.cell.width) as usize)
             .max(2)
+    }
+
+    fn right_reserve(&self) -> f32 {
+        let (scroll, gap, map, edge) = self.chrome_widths();
+        (self.padding * self.scale).max(scroll + gap + map + edge)
+    }
+
+    fn chrome_widths(&self) -> (f32, f32, f32, f32) {
+        (
+            (2.0 * self.scale).round().max(1.0),
+            (2.0 * self.scale).round().max(1.0),
+            (6.0 * self.scale).round().max(4.0),
+            (2.0 * self.scale).round().max(1.0),
+        )
+    }
+
+    fn right_chrome(&self) -> Option<(f32, f32, f32, f32)> {
+        let (scroll, gap, map, edge) = self.chrome_widths();
+        let map_x = self.x + self.width - edge - map;
+        let scroll_x = map_x - gap - scroll;
+        let grid_right = self.grid_x() + self.columns() as f32 * self.cell.width;
+        (scroll_x >= grid_right).then_some((scroll_x, scroll, map_x, map))
     }
 
     pub fn lines(&self) -> usize {
@@ -410,13 +432,22 @@ pub fn draw_pane_base<L: EventListener>(
     // Only the focused solid block hides the glyph under it; unfocused splits draw an outline.
     let solid = cursor.focused && matches!(term.cursor_style().shape, CursorShape::Block);
     let caret = find_caret(term, rows, top, scroll, cursor, pane);
-    let clip = Some(pane.clip_rect());
+    let grid_right =
+        (pane.grid_x() + pane.columns() as f32 * pane.cell.width).min(pane.x + pane.width);
+    let clip = Some([
+        pane.grid_x(),
+        pane.y,
+        (grid_right - pane.grid_x()).max(0.0),
+        pane.height,
+    ]);
 
     for (index, row) in rows[top..].iter().take(pane.lines()).enumerate() {
         let y = pane.grid_y() + index as f32 * pane.cell.height;
         let cells = &grid[row.line];
         let mut pieces: Vec<(usize, Vec<Span>)> = Vec::new();
         let mut after_symbol = false;
+        let block = row.block.and_then(|id| blocks.get(id));
+        let mut occupied = 0;
 
         for column in 0..columns {
             let cell = &cells[Column(column)];
@@ -424,6 +455,9 @@ pub fn draw_pane_base<L: EventListener>(
                 .flags
                 .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
             {
+                if block.is_some() {
+                    occupied = occupied.max(column + 1);
+                }
                 continue;
             }
 
@@ -459,6 +493,17 @@ pub fn draw_pane_base<L: EventListener>(
             let width = pane.cell.width * wide;
             let selected =
                 selection.is_some_and(|range| range.contains(Point::new(row.line, Column(column))));
+            if block.is_some()
+                && (cell.c != ' '
+                    || cell.zerowidth().is_some_and(|extra| !extra.is_empty())
+                    || selected
+                    || bg != default_bg
+                    || underline_style(cell.flags).is_some()
+                    || cell.flags.intersects(Flags::STRIKEOUT | Flags::WRAPLINE)
+                    || caret.is_some_and(|(r, c, _)| r == index && c == column))
+            {
+                occupied = occupied.max(column + wide as usize);
+            }
             if selected {
                 frame.quads.push(Quad::new(
                     x,
@@ -556,8 +601,8 @@ pub fn draw_pane_base<L: EventListener>(
             }
         }
 
-        if let Some(block) = row.block.and_then(|id| blocks.get(id)) {
-            draw_block_marks(frame, block, row, y, blocks, pane, theme);
+        if let Some(block) = block {
+            draw_block_marks(frame, block, row, y, blocks, pane, theme, occupied);
         }
     }
 }
@@ -592,11 +637,12 @@ pub fn draw_pane_overlays<L: EventListener>(
         draw_pinned(frame, block, pane, theme);
     }
 
-    if scroll > 0 && rows.len() > pane.lines() {
+    if scroll > 0
+        && rows.len() > pane.lines()
+        && let Some((bar_x, bar_w, _, _)) = pane.right_chrome()
+    {
         let track_y = pane.grid_y();
         let track_h = pane.lines() as f32 * pane.cell.height;
-        let bar_w = (2.0 * pane.scale).round().max(1.0);
-        let bar_x = pane.x + pane.width - bar_w - (2.0 * pane.scale).round();
         let total = rows.len() as f32;
         let max_top = (rows.len() - pane.lines()) as f32;
         let thumb_h = (pane.lines() as f32 / total * track_h)
@@ -630,12 +676,11 @@ pub fn draw_pane_overlays<L: EventListener>(
     }
 }
 
-fn minimap_rect(pane: PaneLayout) -> (f32, f32, f32, f32) {
-    let strip_w = (6.0 * pane.scale).round().max(4.0);
-    let track_x = pane.x + pane.width - strip_w - (2.0 * pane.scale).round();
+fn minimap_rect(pane: PaneLayout) -> Option<(f32, f32, f32, f32)> {
+    let (_, _, track_x, strip_w) = pane.right_chrome()?;
     let track_y = pane.grid_y();
     let track_h = pane.lines() as f32 * pane.cell.height;
-    (track_x, track_y, strip_w, track_h)
+    Some((track_x, track_y, strip_w, track_h))
 }
 
 /// Draws right-edge status ticks for all command blocks in `rows`.
@@ -649,7 +694,9 @@ pub fn draw_block_minimap(
     if rows.is_empty() || blocks.is_empty() {
         return;
     }
-    let (track_x, track_y, strip_w, track_h) = minimap_rect(pane);
+    let Some((track_x, track_y, strip_w, track_h)) = minimap_rect(pane) else {
+        return;
+    };
     let tick_h = (4.0 * pane.scale).round().max(3.0);
     let total = rows.len().max(1) as f32;
     let mut has_ticks = false;
@@ -694,9 +741,8 @@ pub fn minimap_target(
     if rows.is_empty() || blocks.is_empty() {
         return None;
     }
-    let (track_x, track_y, strip_w, track_h) = minimap_rect(pane);
-    let hit_pad = (4.0 * pane.scale).max(2.0);
-    if x < track_x - hit_pad || x > track_x + strip_w + hit_pad {
+    let (track_x, track_y, strip_w, track_h) = minimap_rect(pane)?;
+    if x < track_x || x >= track_x + strip_w {
         return None;
     }
     if y < track_y || y > track_y + track_h {
@@ -826,15 +872,53 @@ pub fn draw_consent(frame: &mut Frame, prompt: &str, layout: Layout, theme: &The
     let height = cell.height + 10.0 * scale;
     let y = layout.strip();
     let inset = PANEL_INSET * scale;
+    // The renderer batches text after all quads and top-layer Kitty images
+    // after text. Do not let terminal text or image placements obscure the
+    // trusted permission prompt. Keep the pre-existing search clip indices
+    // aligned with the surviving lines.
+    let bottom = y + height;
+    let mut index = 0;
+    let mut clipped_count = 0;
+    frame.lines.retain(|line| {
+        let keep = line.y >= bottom || line.y + cell.height <= y;
+        if keep && index < frame.clip.count {
+            clipped_count += 1;
+        }
+        index += 1;
+        keep
+    });
+    frame.clip.count = clipped_count;
+    let area = frame.pictures.area;
+    let mut upper = Vec::new();
+    frame.pictures.list.retain_mut(|picture| {
+        if picture.z < 0 || picture.y >= bottom || picture.y + picture.height <= y {
+            return true;
+        }
+        let [px, py, pw, ph] = picture.clip.unwrap_or(area);
+        let end = py + ph;
+        if py >= bottom || end <= y {
+            return true;
+        }
+        if py < y {
+            let mut copy = picture.clone();
+            copy.clip = Some([px, py, pw, y - py]);
+            upper.push(copy);
+        }
+        if end > bottom {
+            picture.clip = Some([px, bottom, pw, end - bottom]);
+            true
+        } else {
+            false
+        }
+    });
+    frame.pictures.list.extend(upper);
     frame.quads.push(Quad {
         x: 0.0,
         y,
         width: layout.width,
         height,
         color: rgba(mix(theme.background, theme.accent, 0.2), 1.0),
-        shape: Shape::Rounded {
-            radius: 8.0 * scale,
-        },
+        shape: Shape::Plain,
     });
     let text = format!("{prompt} Ctrl+Shift+Enter allows, Esc denies.");
     let room = (((layout.width - inset * 2.0) / cell.width) as usize).max(1);
@@ -1196,6 +1280,7 @@ pub fn draw_pictures_in<L: EventListener>(
     frame.pictures.area = area_rect;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_block_marks(
     frame: &mut Frame,
     block: &Block,
@@ -1204,6 +1289,7 @@ fn draw_block_marks(
     blocks: &BlockStore,
     pane: PaneLayout,
     theme: &Theme,
+    occupied: usize,
 ) {
     if block.status.is_none() && block.command.is_none() {
         return;
@@ -1252,15 +1338,20 @@ fn draw_block_marks(
     }
 
     let characters: usize = spans.iter().map(|span| span.text.chars().count()).sum();
-    let x = pane.x + pane.width
-        - pane.padding * pane.scale
-        - characters as f32 * pane.cell.width * 0.82;
+    // The terminal owns every occupied cell, including wrapped commands.
+    // Keep the gutter mark even when no complete right-hand label fits.
+    let right = (pane.grid_x() + pane.columns() as f32 * pane.cell.width).min(pane.x + pane.width);
+    let label_width = characters as f32 * pane.cell.width;
+    let x = right - label_width;
+    if x < pane.grid_x() + (occupied as f32 + 1.0) * pane.cell.width {
+        return;
+    }
     frame.lines.push(TextLine {
         x,
         y,
         small: true,
         spans,
-        clip,
+        clip: Some([x, y, label_width, pane.cell.height]),
     });
 }
 
@@ -1411,7 +1502,11 @@ pub fn draw_settings(
         spans: vec![Span::plain("Settings", theme.foreground)],
         clip: header_clip,
     });
-    let subtitle = "~/.config/koral/koral.conf";
+    let subtitle = if cfg!(windows) {
+        "%APPDATA%/koral/koral.conf"
+    } else {
+        "~/.config/koral/koral.conf"
+    };
     let sub_x = (view.container.x + view.container.width
         - subtitle.chars().count() as f32 * small_cell)
         .max(view.container.x + 120.0 * scale);
