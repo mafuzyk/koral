@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Dates use
 `YYYY-MM-DD`; an unreleased section carries the `Unreleased` marker instead of a date.
 
+## [2.0.0-alpha.6] - 2026-12-03
+
+- Native SSD support (`window_decorations` `auto` / `ssd` / `csd` / `none`, with legacy `on`/`off` compatibility) using Wayland `zxdg_decoration_manager_v1` probing without `sctk-adwaita` so compositors without SSD (such as GNOME/Mutter) fall back cleanly to Koral's CSD.
+- Seven full UI presets (`ui_preset`: `koral`, `macos`, `windows`, `gnome`, `minimal`, `cmd`, `powershell`) transforming headerbar layout, window controls, tab styling, badge chrome, and panel radii while respecting the active color theme.
+- Built-in GPU CSD rounded corners (`window_corner_radius`: `auto` or `0..=32` logical px, automatically zeroed under native SSD, maximized, or fullscreen), subtle CSD window outline, CSD edge resize (`drag_resize_window`), and double-click maximize on empty headerbar space.
+
 ## [2.0.0-alpha.5] - 2026-12-02
 
 First public native Windows x64 preview. Linux x64 remains available in
