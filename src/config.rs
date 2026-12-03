@@ -77,6 +77,40 @@ where
     Ok(Launch::Run(parsed))
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum WindowDecorations {
+    #[default]
+    Auto,
+    Ssd,
+    Csd,
+    None,
+}
+
+impl WindowDecorations {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ssd => "ssd",
+            Self::Csd => "csd",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "ssd" | "on" => Ok(Self::Ssd),
+            "csd" | "off" => Ok(Self::Csd),
+            "none" => Ok(Self::None),
+            _ => Err(format!("'{value}' is not auto, ssd, csd or none")),
+        }
+    }
+
+    pub fn requests_native(self) -> bool {
+        matches!(self, Self::Auto | Self::Ssd)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub font: String,
@@ -85,6 +119,7 @@ pub struct Config {
     pub padding: f32,
     pub shell: Option<String>,
     pub matugen: bool,
+    pub window_decorations: WindowDecorations,
     pub theme: Option<String>,
     pub scrollback: usize,
     pub clipboard_read: bool,
@@ -104,6 +139,7 @@ impl Default for Config {
             padding: 8.0,
             shell: None,
             matugen: false,
+            window_decorations: WindowDecorations::Auto,
             theme: None,
             scrollback: 10_000,
             clipboard_read: false,
@@ -256,6 +292,7 @@ fn apply(config: &mut Config, line: &str) -> Result<(), String> {
         },
         "clipboard_read" => toggle(value).map(|on| config.clipboard_read = on),
         "matugen" => toggle(value).map(|on| config.matugen = on),
+        "window_decorations" => WindowDecorations::parse(value).map(|mode| config.window_decorations = mode),
         other => Err(format!("unknown setting '{other}'")),
     }
 }

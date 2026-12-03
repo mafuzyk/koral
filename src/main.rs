@@ -33,7 +33,57 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::wayland::WindowAttributesExtWayland;
+use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::window::{CursorIcon, UserAttentionType, Window, WindowId};
+
+#[cfg(target_os = "linux")]
+fn wayland_supports_ssd() -> bool {
+    use wayland_client::protocol::wl_registry;
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+
+    struct RegistryProbe {
+        ssd: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for RegistryProbe {
+        fn event(
+            state: &mut Self,
+            _: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global { interface, .. } = event
+                && interface == "zxdg_decoration_manager_v1"
+            {
+                state.ssd = true;
+            }
+        }
+    }
+
+    let Ok(conn) = Connection::connect_to_env() else {
+        return false;
+    };
+    let display = conn.display();
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let _registry = display.get_registry(&qh, ());
+    let mut probe = RegistryProbe { ssd: false };
+    let _ = queue.roundtrip(&mut probe);
+    probe.ssd
+}
+
+fn detect_native_ssd(event_loop: &ActiveEventLoop) -> bool {
+    let Ok(handle) = event_loop.display_handle() else {
+        return true;
+    };
+    match handle.as_raw() {
+        #[cfg(target_os = "linux")]
+        RawDisplayHandle::Wayland(_) => wayland_supports_ssd(),
+        _ => true,
+    }
+}
 
 const CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 
@@ -149,6 +199,7 @@ struct App {
     proxy: EventLoopProxy<UserEvent>,
     args: Args,
     window: Option<Arc<Window>>,
+    supports_native_ssd: bool,
     renderer: Option<Renderer>,
     ipc: Option<ipc::Server>,
     tabs: Option<Tabs<Tab>>,
@@ -193,6 +244,7 @@ impl App {
             proxy,
             args,
             window: None,
+            supports_native_ssd: false,
             renderer: None,
             ipc: None,
             tabs: None,
@@ -221,6 +273,10 @@ impl App {
             search: None,
             link: None,
         }
+    }
+
+    fn wants_native_decorations(&self) -> bool {
+        self.supports_native_ssd && self.config.window_decorations.requests_native()
     }
 
     fn layout(&self) -> Option<Layout> {
@@ -669,9 +725,13 @@ impl App {
         }
         let (source, config) = config::update(&current, key, value)?;
         let font_changed = config.face() != self.config.face() || config.font_size != self.config.font_size;
+        let decorations_changed = config.window_decorations != self.config.window_decorations;
         self.source = source;
         self.config = config;
         self.theme = matugen::resolve_theme(self.config.matugen, self.config.theme.as_deref());
+        if decorations_changed && let Some(window) = &self.window {
+            window.set_decorations(self.wants_native_decorations());
+        }
 
         if font_changed && let Some(renderer) = &mut self.renderer {
             renderer.set_font(&self.config.face(), input::zoomed(self.config.font_size, self.zoom));
@@ -704,9 +764,13 @@ impl App {
             report(&format!("config.sharky {error}"));
         }
         let font_changed = config.face() != self.config.face() || config.font_size != self.config.font_size;
+        let decorations_changed = config.window_decorations != self.config.window_decorations;
         self.source = source;
         self.config = config;
         self.theme = matugen::resolve_theme(self.config.matugen, self.config.theme.as_deref());
+        if decorations_changed && let Some(window) = &self.window {
+            window.set_decorations(self.wants_native_decorations());
+        }
         if font_changed && let Some(renderer) = &mut self.renderer {
             renderer.set_font(&self.config.face(), input::zoomed(self.config.font_size, self.zoom));
         }
@@ -1607,6 +1671,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() {
             return;
         }
+        self.supports_native_ssd = detect_native_ssd(event_loop);
         let title = self.args.title.as_deref().unwrap_or("koral");
         let class = self.args.class.as_deref().unwrap_or("koral");
         let attributes = Window::default_attributes()
@@ -1614,7 +1679,7 @@ impl ApplicationHandler<UserEvent> for App {
             .with_name(class, class)
             .with_inner_size(LogicalSize::new(960.0, 600.0))
             .with_transparent(true)
-            .with_decorations(false);
+            .with_decorations(self.wants_native_decorations());
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {

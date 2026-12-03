@@ -23,7 +23,10 @@ pollster = "1.0.1"
 sharky-config = { git = "https://github.com/mafuzyk/sharky-shell", tag = "v4.0.0-alpha.2" }
 ttf-parser = "0.25"
 wgpu = "30"
-winit = "0.30"
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
 
 [profile.dev]
 debug = "line-tables-only"

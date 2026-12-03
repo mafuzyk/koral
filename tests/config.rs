@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use koral::config::{Config, append, log_path, migrate, parse, path, set};
+use koral::config::{Config, WindowDecorations, append, log_path, migrate, parse, path, set};
 use koral::input::{Action, BindKey, Keybind};
 use winit::keyboard::ModifiersState;
 
@@ -250,4 +250,19 @@ bind ctrl+shift+, settings
     assert_eq!(errors("polyp clipboard_read maybe\n").len(), 1);
     assert_eq!(errors("bind ctrl+shift+x nope\n").len(), 1);
     assert!(set(source, "opacity", "0.75").contains("bind ctrl+shift+n new_tab"));
+}
+
+#[test]
+fn window_decorations_parse_and_validate() {
+    assert_eq!(config("").window_decorations, WindowDecorations::Auto);
+    assert!(config("").window_decorations.requests_native());
+    assert_eq!(config("polyp window_decorations auto\n").window_decorations, WindowDecorations::Auto);
+    assert_eq!(config("polyp window_decorations ssd\n").window_decorations, WindowDecorations::Ssd);
+    assert_eq!(config("polyp window_decorations on\n").window_decorations, WindowDecorations::Ssd);
+    assert_eq!(config("polyp window_decorations csd\n").window_decorations, WindowDecorations::Csd);
+    assert_eq!(config("polyp window_decorations off\n").window_decorations, WindowDecorations::Csd);
+    assert_eq!(config("polyp window_decorations none\n").window_decorations, WindowDecorations::None);
+    assert!(!WindowDecorations::Csd.requests_native());
+    assert!(!WindowDecorations::None.requests_native());
+    assert_eq!(errors("polyp window_decorations maybe\n").len(), 1);
 }

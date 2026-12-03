@@ -245,3 +245,21 @@ fn font_picker_filters_wraps_and_picks_rows() {
     assert!(s2.pick(0, 6));
     assert_eq!(s2.picker.unwrap().selected, 7);
 }
+
+#[test]
+fn window_decorations_field_cycles_choices() {
+    assert_eq!(value(index("window_decorations"), &Config::default()), "auto");
+    assert_eq!(
+        on("window_decorations").handle(Command::More, &Config::default()),
+        Outcome::Change("window_decorations", "ssd".to_string())
+    );
+    let ssd = Config { window_decorations: koral::config::WindowDecorations::Ssd, ..Config::default() };
+    assert_eq!(
+        on("window_decorations").handle(Command::More, &ssd),
+        Outcome::Change("window_decorations", "csd".to_string())
+    );
+    assert_eq!(
+        on("window_decorations").handle(Command::Less, &Config::default()),
+        Outcome::Change("window_decorations", "none".to_string())
+    );
+}

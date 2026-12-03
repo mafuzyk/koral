@@ -40,10 +40,17 @@ pub struct Field {
 }
 
 const ITALIC_CHOICES: &[&str] = &["oblique", "italic"];
+const WINDOW_DECORATIONS_CHOICES: &[&str] = &["auto", "ssd", "csd", "none"];
 
-pub const FIELDS: [Field; 12] = [
+pub const FIELDS: [Field; 13] = [
     Field { section: Section::Appearance, key: "theme", label: "Theme", kind: Kind::Theme },
     Field { section: Section::Appearance, key: "matugen", label: "Colours from matugen", kind: Kind::Toggle },
+    Field {
+        section: Section::Appearance,
+        key: "window_decorations",
+        label: "Window decorations",
+        kind: Kind::Choice(WINDOW_DECORATIONS_CHOICES),
+    },
     Field {
         section: Section::Appearance,
         key: "opacity",
@@ -398,6 +405,7 @@ pub fn value(field: usize, config: &Config) -> String {
     match FIELDS[field].key {
         "theme" => config.theme.clone().unwrap_or_else(|| "sharky".to_string()),
         "matugen" => if config.matugen { "on" } else { "off" }.to_string(),
+        "window_decorations" => config.window_decorations.as_str().to_string(),
         "opacity" => config.opacity.to_string(),
         "padding" => config.padding.to_string(),
         "font" => config.font.clone(),
