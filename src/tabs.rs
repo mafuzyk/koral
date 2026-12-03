@@ -1,4 +1,5 @@
 use crate::blocks::{Activity, BlockStore};
+use crate::config::UiPreset;
 
 const MAX_TAB: f32 = 220.0;
 const LEFT_INSET: f32 = 8.0;
@@ -142,15 +143,31 @@ pub struct Rect {
     pub height: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowControl {
+    Close,
+    Minimize,
+    Maximize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ControlButton {
+    pub kind: WindowControl,
+    pub rect: Rect,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bar {
     pub tabs: Vec<Rect>,
     pub new_tab: Rect,
     pub settings: Rect,
+    pub controls: Vec<ControlButton>,
+    pub badge: Option<Rect>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
+    Control(WindowControl),
     Tab(usize),
     Close(usize),
     New,
@@ -159,7 +176,7 @@ pub enum Hit {
 }
 
 impl Rect {
-    fn contains(&self, x: f32, y: f32) -> bool {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
         (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
     }
 }
@@ -192,10 +209,320 @@ pub fn layout(count: usize, width: f32, height: f32) -> Bar {
         tabs,
         new_tab,
         settings,
+        controls: Vec::new(),
+        badge: None,
+    }
+}
+
+pub fn layout_with_style(
+    count: usize,
+    width: f32,
+    height: f32,
+    scale: f32,
+    preset: UiPreset,
+    show_controls: bool,
+) -> Bar {
+    match preset {
+        UiPreset::Koral => layout(count, width, height),
+        UiPreset::MacOs => layout_macos(count, width, height, scale, show_controls),
+        UiPreset::Gnome => layout_gnome(count, width, height, scale, show_controls),
+        UiPreset::Windows => {
+            layout_right_controls(count, width, height, scale, 46.0 * scale, None, show_controls)
+        }
+        UiPreset::Cmd => layout_right_controls(
+            count,
+            width,
+            height,
+            scale,
+            36.0 * scale,
+            Some(48.0 * scale),
+            show_controls,
+        ),
+        UiPreset::PowerShell => layout_right_controls(
+            count,
+            width,
+            height,
+            scale,
+            42.0 * scale,
+            Some(44.0 * scale),
+            show_controls,
+        ),
+        UiPreset::Minimal => layout_minimal(count, width, height, scale),
+    }
+}
+
+fn layout_macos(
+    count: usize,
+    width: f32,
+    height: f32,
+    scale: f32,
+    show_controls: bool,
+) -> Bar {
+    let mut controls = Vec::new();
+    let left_end = if show_controls {
+        let start_x = 12.0 * scale;
+        let btn_w = 20.0 * scale;
+        for (i, kind) in [
+            WindowControl::Close,
+            WindowControl::Minimize,
+            WindowControl::Maximize,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            controls.push(ControlButton {
+                kind,
+                rect: Rect {
+                    x: start_x + i as f32 * btn_w,
+                    y: 0.0,
+                    width: btn_w,
+                    height,
+                },
+            });
+        }
+        start_x + 3.0 * btn_w + 8.0 * scale
+    } else {
+        10.0 * scale
+    };
+    let settings = Rect {
+        x: (width - height).max(left_end),
+        y: 0.0,
+        width: height,
+        height,
+    };
+    let new_tab = Rect {
+        x: (settings.x - height).max(left_end),
+        y: 0.0,
+        width: height,
+        height,
+    };
+    let room = (new_tab.x - left_end - 4.0 * scale).max(0.0);
+    let max_tab = MAX_TAB * scale;
+    let tabs = if count <= 1 {
+        let tab_w = room.min(max_tab);
+        let centered_x = ((width - tab_w) * 0.5).clamp(left_end, (new_tab.x - tab_w).max(left_end));
+        (0..count)
+            .map(|_| Rect {
+                x: centered_x,
+                y: 0.0,
+                width: tab_w,
+                height,
+            })
+            .collect()
+    } else {
+        let tab_w = (room / count as f32).min(max_tab);
+        (0..count)
+            .map(|i| Rect {
+                x: left_end + i as f32 * tab_w,
+                y: 0.0,
+                width: tab_w,
+                height,
+            })
+            .collect()
+    };
+    Bar {
+        tabs,
+        new_tab,
+        settings,
+        controls,
+        badge: None,
+    }
+}
+
+fn layout_gnome(
+    count: usize,
+    width: f32,
+    height: f32,
+    scale: f32,
+    show_controls: bool,
+) -> Bar {
+    let margin = 6.0 * scale;
+    let new_tab = Rect {
+        x: margin,
+        y: 0.0,
+        width: height,
+        height,
+    };
+    let left_end = new_tab.x + new_tab.width + margin;
+    let mut controls = Vec::new();
+    let right_limit = if show_controls {
+        let btn_w = 30.0 * scale;
+        let gap = 4.0 * scale;
+        let total = 3.0 * btn_w + 2.0 * gap + margin;
+        let start_x = (width - total).max(left_end);
+        for (i, kind) in [
+            WindowControl::Minimize,
+            WindowControl::Maximize,
+            WindowControl::Close,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            controls.push(ControlButton {
+                kind,
+                rect: Rect {
+                    x: start_x + i as f32 * (btn_w + gap),
+                    y: 0.0,
+                    width: btn_w,
+                    height,
+                },
+            });
+        }
+        start_x - 2.0 * scale
+    } else {
+        (width - margin).max(left_end)
+    };
+    let settings = Rect {
+        x: (right_limit - height).max(left_end),
+        y: 0.0,
+        width: height,
+        height,
+    };
+    let room = (settings.x - left_end - margin).max(0.0);
+    let max_tab = MAX_TAB * scale;
+    let tabs = if count <= 1 {
+        let tab_w = room.min(max_tab);
+        let centered_x = ((width - tab_w) * 0.5)
+            .clamp(left_end, (settings.x - margin - tab_w).max(left_end));
+        (0..count)
+            .map(|_| Rect {
+                x: centered_x,
+                y: 0.0,
+                width: tab_w,
+                height,
+            })
+            .collect()
+    } else {
+        let tab_w = (room / count as f32).min(max_tab);
+        (0..count)
+            .map(|i| Rect {
+                x: left_end + i as f32 * tab_w,
+                y: 0.0,
+                width: tab_w,
+                height,
+            })
+            .collect()
+    };
+    Bar {
+        tabs,
+        new_tab,
+        settings,
+        controls,
+        badge: None,
+    }
+}
+
+fn layout_right_controls(
+    count: usize,
+    width: f32,
+    height: f32,
+    scale: f32,
+    btn_w: f32,
+    badge_w: Option<f32>,
+    show_controls: bool,
+) -> Bar {
+    let badge = badge_w.map(|bw| Rect {
+        x: 6.0 * scale,
+        y: 0.0,
+        width: bw,
+        height,
+    });
+    let left_end = badge.map_or(LEFT_INSET * scale, |b| b.x + b.width + 6.0 * scale);
+    let mut controls = Vec::new();
+    let controls_start = if show_controls {
+        let start_x = (width - 3.0 * btn_w).max(left_end);
+        for (i, kind) in [
+            WindowControl::Minimize,
+            WindowControl::Maximize,
+            WindowControl::Close,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            controls.push(ControlButton {
+                kind,
+                rect: Rect {
+                    x: start_x + i as f32 * btn_w,
+                    y: 0.0,
+                    width: btn_w,
+                    height,
+                },
+            });
+        }
+        start_x
+    } else {
+        width.max(left_end)
+    };
+    let settings = Rect {
+        x: (controls_start - height).max(left_end),
+        y: 0.0,
+        width: height,
+        height,
+    };
+    let room = (settings.x - left_end - height).max(0.0);
+    let tab_w = (room / count.max(1) as f32).min(MAX_TAB * scale);
+    let tabs: Vec<Rect> = (0..count)
+        .map(|i| Rect {
+            x: left_end + i as f32 * tab_w,
+            y: 0.0,
+            width: tab_w,
+            height,
+        })
+        .collect();
+    let new_tab = Rect {
+        x: left_end + count as f32 * tab_w,
+        y: 0.0,
+        width: height,
+        height,
+    };
+    Bar {
+        tabs,
+        new_tab,
+        settings,
+        controls,
+        badge,
+    }
+}
+
+fn layout_minimal(count: usize, width: f32, height: f32, scale: f32) -> Bar {
+    let left_end = 4.0 * scale;
+    let settings = Rect {
+        x: (width - height).max(left_end),
+        y: 0.0,
+        width: height,
+        height,
+    };
+    let room = (settings.x - left_end - height).max(0.0);
+    let tab_w = (room / count.max(1) as f32).min(MAX_TAB * scale);
+    let tabs: Vec<Rect> = (0..count)
+        .map(|i| Rect {
+            x: left_end + i as f32 * tab_w,
+            y: 0.0,
+            width: tab_w,
+            height,
+        })
+        .collect();
+    let new_tab = Rect {
+        x: left_end + count as f32 * tab_w,
+        y: 0.0,
+        width: height,
+        height,
+    };
+    Bar {
+        tabs,
+        new_tab,
+        settings,
+        controls: Vec::new(),
+        badge: None,
     }
 }
 
 pub fn hit(bar: &Bar, x: f32, y: f32) -> Hit {
+    for control in &bar.controls {
+        if control.rect.contains(x, y) {
+            return Hit::Control(control.kind);
+        }
+    }
     if bar.new_tab.contains(x, y) {
         return Hit::New;
     }

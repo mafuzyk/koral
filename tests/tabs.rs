@@ -1,8 +1,11 @@
 use std::time::Instant;
 
 use koral::blocks::BlockStore;
+use koral::config::UiPreset;
 use koral::marks::Mark;
-use koral::tabs::{Hit, Ring, Tabs, clean_title, hit, layout, ring, title};
+use koral::tabs::{
+    Hit, Ring, Tabs, WindowControl, clean_title, hit, layout, layout_with_style, ring, title,
+};
 
 fn tabs(count: usize) -> Tabs<usize> {
     let mut tabs = Tabs::new(0);
@@ -289,4 +292,47 @@ fn a_bell_in_a_hidden_tab_does_both() {
             urgent: true
         }
     );
+}
+
+#[test]
+fn preset_bar_layouts_place_controls_and_badges_per_preset() {
+    let mac = layout_with_style(1, 1000.0, 38.0, 1.0, UiPreset::MacOs, true);
+    assert_eq!(mac.controls.len(), 3);
+    assert_eq!(mac.controls[0].kind, WindowControl::Close);
+    assert!(mac.controls[2].rect.x < mac.tabs[0].x);
+    let close = mac.controls[0].rect;
+    assert_eq!(
+        hit(&mac, close.x + close.width * 0.5, close.y + 10.0),
+        Hit::Control(WindowControl::Close)
+    );
+
+    let mac_no_ctrl = layout_with_style(2, 1000.0, 38.0, 1.0, UiPreset::MacOs, false);
+    assert!(mac_no_ctrl.controls.is_empty());
+
+    let win = layout_with_style(2, 1000.0, 36.0, 1.0, UiPreset::Windows, true);
+    assert_eq!(win.controls.len(), 3);
+    assert_eq!(win.controls[0].kind, WindowControl::Minimize);
+    assert_eq!(win.controls[2].kind, WindowControl::Close);
+    assert!(win.settings.x + win.settings.width <= win.controls[0].rect.x + 0.01);
+
+    let gnome = layout_with_style(2, 1000.0, 40.0, 1.0, UiPreset::Gnome, true);
+    assert_eq!(gnome.controls.len(), 3);
+    assert!(gnome.new_tab.x < gnome.tabs[0].x);
+    assert!(gnome.settings.x + gnome.settings.width <= gnome.controls[0].rect.x);
+
+    let cmd = layout_with_style(1, 900.0, 32.0, 1.0, UiPreset::Cmd, true);
+    assert!(cmd.badge.is_some());
+    assert_eq!(cmd.controls.len(), 3);
+    assert!(cmd.badge.unwrap().x + cmd.badge.unwrap().width < cmd.tabs[0].x);
+
+    let ps = layout_with_style(1, 900.0, 34.0, 1.0, UiPreset::PowerShell, true);
+    assert!(ps.badge.is_some());
+    assert_eq!(ps.controls.len(), 3);
+
+    let min = layout_with_style(2, 900.0, 28.0, 1.0, UiPreset::Minimal, true);
+    assert!(min.controls.is_empty());
+    assert!(min.badge.is_none());
+
+    let koral = layout_with_style(2, 900.0, 38.0, 1.0, UiPreset::Koral, true);
+    assert!(koral.controls.is_empty());
 }

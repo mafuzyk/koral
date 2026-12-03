@@ -29,6 +29,7 @@ fn drawn(settings: &Settings, config: &Config, error: Option<&str>) -> koral::fr
         scale: 1.0,
         padding: 8.0,
         cell,
+        preset: koral::config::UiPreset::Koral,
     };
     let mut frame = koral::frame::Frame::default();
     koral::frame::draw_settings(
@@ -403,4 +404,57 @@ theme github-dark
     };
     scrolled.keep_selected_visible(12);
     assert!(scrolled.scroll > 0);
+}
+
+#[test]
+fn preset_decorations_and_corner_radius_fields_cycle_and_step() {
+    use koral::config::{UiPreset, WindowDecorations};
+    use koral::settings::display_value;
+
+    assert_eq!(value(index("ui_preset"), &Config::default()), "koral");
+    assert_eq!(display_value(index("ui_preset"), &Config::default()), "Koral");
+    assert_eq!(
+        on("ui_preset").handle(Command::More, &Config::default()),
+        Outcome::Change("ui_preset", "macos".to_string())
+    );
+
+    assert_eq!(value(index("window_decorations"), &Config::default()), "auto");
+    assert_eq!(
+        on("window_decorations").handle(Command::More, &Config::default()),
+        Outcome::Change("window_decorations", "ssd".to_string())
+    );
+
+    let mac_cfg = Config {
+        ui_preset: UiPreset::MacOs,
+        window_decorations: WindowDecorations::Csd,
+        window_corner_radius: None,
+        ..Config::default()
+    };
+    assert_eq!(display_value(index("ui_preset"), &mac_cfg), "macOS");
+    assert_eq!(
+        display_value(index("window_corner_radius"), &mac_cfg),
+        "auto (12px)"
+    );
+    assert_eq!(
+        on("window_corner_radius").handle(Command::More, &mac_cfg),
+        Outcome::Change("window_corner_radius", "14".to_string())
+    );
+    assert_eq!(
+        on("window_corner_radius").handle(Command::Less, &mac_cfg),
+        Outcome::Change("window_corner_radius", "10".to_string())
+    );
+
+    let zero_radius = Config {
+        window_corner_radius: Some(0.0),
+        ..mac_cfg
+    };
+    assert_eq!(display_value(index("window_corner_radius"), &zero_radius), "0px");
+    assert_eq!(
+        on("window_corner_radius").handle(Command::Less, &zero_radius),
+        Outcome::Change("window_corner_radius", "auto".to_string())
+    );
+    assert_eq!(
+        on("window_corner_radius").handle(Command::Confirm, &zero_radius),
+        Outcome::Change("window_corner_radius", "auto".to_string())
+    );
 }

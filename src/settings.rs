@@ -1,4 +1,5 @@
-use crate::config::Config;
+use crate::config::{Config, UiPreset};
+use crate::preset;
 use crate::tabs::Rect;
 use crate::theme::{BUILTINS, ThemeInfo, theme_name};
 
@@ -34,6 +35,7 @@ pub enum Kind {
     Font,
     Text,
     Number { min: f32, max: f32, step: f32 },
+    OptionalNumber { min: f32, max: f32, step: f32 },
     Choice(&'static [&'static str]),
     Toggle,
 }
@@ -51,13 +53,20 @@ const PERMISSION_CHOICES: &[&str] = &["allow", "ask", "deny"];
 const TAB_BAR_CHOICES: &[&str] = &["always", "auto", "hidden"];
 const CURSOR_SHAPE_CHOICES: &[&str] = &["block", "beam", "underline"];
 const PRESENT_MODE_CHOICES: &[&str] = &["auto", "fifo", "mailbox", "immediate"];
+const WINDOW_DECORATIONS_CHOICES: &[&str] = &["auto", "ssd", "csd", "none"];
 
-pub const FIELDS: [Field; 25] = [
+pub const FIELDS: [Field; 27] = [
     Field {
         section: Section::Appearance,
         key: "theme",
         label: "Theme",
         kind: Kind::Theme,
+    },
+    Field {
+        section: Section::Appearance,
+        key: "ui_preset",
+        label: "UI preset",
+        kind: Kind::Choice(UiPreset::CHOICES),
     },
     Field {
         section: Section::Appearance,
@@ -68,8 +77,18 @@ pub const FIELDS: [Field; 25] = [
     Field {
         section: Section::Appearance,
         key: "window_decorations",
-        label: "System title bar",
-        kind: Kind::Toggle,
+        label: "Window decorations",
+        kind: Kind::Choice(WINDOW_DECORATIONS_CHOICES),
+    },
+    Field {
+        section: Section::Appearance,
+        key: "window_corner_radius",
+        label: "CSD corner radius",
+        kind: Kind::OptionalNumber {
+            min: 0.0,
+            max: 32.0,
+            step: 2.0,
+        },
     },
     Field {
         section: Section::Appearance,
@@ -374,6 +393,11 @@ impl Settings {
             Command::Down => self.selected = (self.selected + 1) % FIELDS.len(),
             Command::Less => return step(self.selected, -1.0, config),
             Command::More => return step(self.selected, 1.0, config),
+            Command::Confirm if matches!(kind, Kind::OptionalNumber { .. }) => {
+                if config.window_corner_radius.is_some() {
+                    return Outcome::Change(FIELDS[self.selected].key, "auto".to_string());
+                }
+            }
             Command::Confirm if kind == Kind::Text => {
                 self.editing = Some(value(self.selected, config));
             }
@@ -568,46 +592,75 @@ fn cycle_theme(dir: isize, config: &Config) -> Outcome {
 }
 
 fn step(field: usize, direction: f32, config: &Config) -> Outcome {
-    let Field {
-        key,
-        kind: Kind::Number { min, max, step },
-        ..
-    } = FIELDS[field]
-    else {
-        return Outcome::Nothing;
-    };
-    let current: f32 = value(field, config).parse().unwrap_or(min);
-    // Whole steps from zero keep 0.75 from turning into 0.75000006 in the file.
-    let next = (((current / step).round() + direction) * step).clamp(min, max);
-    if (next - current).abs() < 1e-4 {
-        return Outcome::Nothing;
+    match FIELDS[field] {
+        Field {
+            key,
+            kind: Kind::Number { min, max, step },
+            ..
+        } => {
+            let current: f32 = value(field, config).parse().unwrap_or(min);
+            // Whole steps from zero keep 0.75 from turning into 0.75000006 in the file.
+            let next = (((current / step).round() + direction) * step).clamp(min, max);
+            if (next - current).abs() < 1e-4 {
+                return Outcome::Nothing;
+            }
+            let digits = if step < 0.1 {
+                2
+            } else if step < 1.0 {
+                1
+            } else {
+                0
+            };
+            let text = format!("{next:.digits$}");
+            let text = if digits > 0 {
+                text.trim_end_matches('0').trim_end_matches('.').to_string()
+            } else {
+                text
+            };
+            Outcome::Change(key, text)
+        }
+        Field {
+            key,
+            kind: Kind::OptionalNumber { min, max, step },
+            ..
+        } => {
+            let base = preset::style(config.ui_preset).default_corner_radius;
+            match config.window_corner_radius {
+                None => {
+                    let next = if direction > 0.0 {
+                        (base + step).clamp(min, max)
+                    } else if base > min {
+                        (base - step).max(min)
+                    } else {
+                        return Outcome::Nothing;
+                    };
+                    Outcome::Change(key, format!("{}", next.round() as i32))
+                }
+                Some(current) => {
+                    if direction < 0.0 && current <= min + 1e-4 {
+                        return Outcome::Change(key, "auto".to_string());
+                    }
+                    let next = (((current / step).round() + direction) * step).clamp(min, max);
+                    if (next - current).abs() < 1e-4 {
+                        return Outcome::Nothing;
+                    }
+                    Outcome::Change(key, format!("{}", next.round() as i32))
+                }
+            }
+        }
+        _ => Outcome::Nothing,
     }
-    let digits = if step < 0.1 {
-        2
-    } else if step < 1.0 {
-        1
-    } else {
-        0
-    };
-    let text = format!("{next:.digits$}");
-    let text = if digits > 0 {
-        text.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        text
-    };
-    Outcome::Change(key, text)
 }
 
 pub fn value(field: usize, config: &Config) -> String {
     match FIELDS[field].key {
         "theme" => config.theme.clone().unwrap_or_else(|| "sharky".to_string()),
+        "ui_preset" => config.ui_preset.as_str().to_string(),
         "matugen" => if config.matugen { "on" } else { "off" }.to_string(),
-        "window_decorations" => if config.window_decorations {
-            "on"
-        } else {
-            "off"
-        }
-        .to_string(),
+        "window_decorations" => config.window_decorations.as_str().to_string(),
+        "window_corner_radius" => config
+            .window_corner_radius
+            .map_or_else(|| "auto".to_string(), |r| format!("{}", r.round() as i32)),
         "tab_bar" => config.tab_bar.as_str().to_string(),
         "cursor_shape" => config.cursor_shape.as_str().to_string(),
         "cursor_blink" => if config.cursor_blink { "on" } else { "off" }.to_string(),
@@ -641,10 +694,20 @@ pub fn value(field: usize, config: &Config) -> String {
 
 pub fn display_value(field: usize, config: &Config) -> String {
     let raw = value(field, config);
-    match FIELDS[field].kind {
-        Kind::Theme => theme_name(&raw).unwrap_or(&raw).to_string(),
-        Kind::Text if raw.is_empty() => "Default".to_string(),
-        _ => raw,
+    match FIELDS[field].key {
+        "ui_preset" => config.ui_preset.label().to_string(),
+        "window_corner_radius" => match config.window_corner_radius {
+            None => {
+                let def = preset::style(config.ui_preset).default_corner_radius.round() as i32;
+                format!("auto ({def}px)")
+            }
+            Some(r) => format!("{}px", r.round() as i32),
+        },
+        _ => match FIELDS[field].kind {
+            Kind::Theme => theme_name(&raw).unwrap_or(&raw).to_string(),
+            Kind::Text if raw.is_empty() => "Default".to_string(),
+            _ => raw,
+        },
     }
 }
 
@@ -752,7 +815,8 @@ impl SettingsView {
         let more_x = self.left.x + self.left.width - self.inset() - self.arrow_width;
         let value_span = match kind {
             Kind::Number { .. } => 68.0 * self.scale,
-            Kind::Choice(_) => 82.0 * self.scale,
+            Kind::OptionalNumber { .. } => 96.0 * self.scale,
+            Kind::Choice(_) => 92.0 * self.scale,
             Kind::Theme => 148.0 * self.scale,
             _ => return None,
         };

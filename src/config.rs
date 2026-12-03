@@ -284,6 +284,107 @@ impl TabBarMode {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum WindowDecorations {
+    #[default]
+    Auto,
+    Ssd,
+    Csd,
+    None,
+}
+
+impl WindowDecorations {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ssd => "ssd",
+            Self::Csd => "csd",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "ssd" | "on" => Ok(Self::Ssd),
+            "csd" | "off" => Ok(Self::Csd),
+            "none" => Ok(Self::None),
+            _ => Err(format!("'{value}' is not auto, ssd, csd or none")),
+        }
+    }
+
+    pub fn requests_native(self) -> bool {
+        matches!(self, Self::Auto | Self::Ssd)
+    }
+
+    pub fn allows_csd_controls(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum UiPreset {
+    #[default]
+    Koral,
+    MacOs,
+    Windows,
+    Gnome,
+    Minimal,
+    Cmd,
+    PowerShell,
+}
+
+impl UiPreset {
+    pub const CHOICES: &'static [&'static str] = &[
+        "koral",
+        "macos",
+        "windows",
+        "gnome",
+        "minimal",
+        "cmd",
+        "powershell",
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Koral => "koral",
+            Self::MacOs => "macos",
+            Self::Windows => "windows",
+            Self::Gnome => "gnome",
+            Self::Minimal => "minimal",
+            Self::Cmd => "cmd",
+            Self::PowerShell => "powershell",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Koral => "Koral",
+            Self::MacOs => "macOS",
+            Self::Windows => "Windows",
+            Self::Gnome => "GNOME",
+            Self::Minimal => "Minimal",
+            Self::Cmd => "CMD",
+            Self::PowerShell => "PowerShell",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "koral" => Ok(Self::Koral),
+            "macos" => Ok(Self::MacOs),
+            "windows" => Ok(Self::Windows),
+            "gnome" => Ok(Self::Gnome),
+            "minimal" => Ok(Self::Minimal),
+            "cmd" => Ok(Self::Cmd),
+            "powershell" => Ok(Self::PowerShell),
+            _ => Err(format!(
+                "'{value}' is not koral, macos, windows, gnome, minimal, cmd or powershell"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub font: String,
@@ -293,7 +394,9 @@ pub struct Config {
     pub shell: Option<String>,
     pub shell_integration: bool,
     pub matugen: bool,
-    pub window_decorations: bool,
+    pub window_decorations: WindowDecorations,
+    pub ui_preset: UiPreset,
+    pub window_corner_radius: Option<f32>,
     pub tab_bar: TabBarMode,
     pub cursor_shape: CursorShapeConfig,
     pub cursor_blink: bool,
@@ -330,7 +433,9 @@ impl Default for Config {
             shell: None,
             shell_integration: true,
             matugen: false,
-            window_decorations: cfg!(windows),
+            window_decorations: WindowDecorations::Auto,
+            ui_preset: UiPreset::Koral,
+            window_corner_radius: None,
             tab_bar: TabBarMode::Always,
             cursor_shape: CursorShapeConfig::Block,
             cursor_blink: true,
@@ -647,7 +752,18 @@ fn apply(config: &mut Config, line: &str) -> Result<(), String> {
             _ => Err(format!("'{value}' is not an integer from 0 to 1000000")),
         },
         "matugen" => toggle(&value).map(|on| config.matugen = on),
-        "window_decorations" => toggle(&value).map(|on| config.window_decorations = on),
+        "window_decorations" => {
+            WindowDecorations::parse(&value).map(|mode| config.window_decorations = mode)
+        }
+        "ui_preset" => UiPreset::parse(&value).map(|preset| config.ui_preset = preset),
+        "window_corner_radius" => {
+            if value.is_empty() || value.eq_ignore_ascii_case("auto") {
+                config.window_corner_radius = None;
+                Ok(())
+            } else {
+                number(&value, 0.0, 32.0).map(|radius| config.window_corner_radius = Some(radius))
+            }
+        }
         "tab_bar" => {
             config.tab_bar = match value.as_str() {
                 "always" => TabBarMode::Always,

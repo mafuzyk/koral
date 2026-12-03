@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
-use koral::config::{Config, append, log_path, migrate, parse, path, set};
+use koral::config::{
+    Config, UiPreset, WindowDecorations, append, log_path, migrate, parse, path, set,
+};
 use koral::input::{Action, BindKey, Keybind};
 use winit::keyboard::ModifiersState;
 
@@ -47,11 +49,61 @@ fn present_mode_defaults_to_auto_and_rejects_unknown_modes() {
 
 #[test]
 fn system_title_bar_is_opt_in_and_round_trips() {
-    assert_eq!(config("").window_decorations, cfg!(windows));
+    assert_eq!(config("").window_decorations, WindowDecorations::Auto);
+    assert!(config("").window_decorations.requests_native());
     let enabled = set("", "window_decorations", "on");
-    assert!(config(&enabled).window_decorations);
+    assert_eq!(config(&enabled).window_decorations, WindowDecorations::Ssd);
     let disabled = set(&enabled, "window_decorations", "off");
-    assert!(!config(&disabled).window_decorations);
+    assert_eq!(config(&disabled).window_decorations, WindowDecorations::Csd);
+    assert_eq!(
+        config("window_decorations none\n").window_decorations,
+        WindowDecorations::None
+    );
+    assert!(!WindowDecorations::Csd.requests_native());
+    assert!(!WindowDecorations::None.requests_native());
+    assert!(WindowDecorations::Csd.allows_csd_controls());
+    assert!(!WindowDecorations::None.allows_csd_controls());
+    assert_eq!(errors("window_decorations maybe\n").len(), 1);
+}
+
+#[test]
+fn ui_preset_and_corner_radius_parse_and_validate() {
+    assert_eq!(config("").ui_preset, UiPreset::Koral);
+    assert_eq!(config("").window_corner_radius, None);
+
+    for (raw, expected) in [
+        ("koral", UiPreset::Koral),
+        ("macos", UiPreset::MacOs),
+        ("MacOS", UiPreset::MacOs),
+        ("windows", UiPreset::Windows),
+        ("gnome", UiPreset::Gnome),
+        ("minimal", UiPreset::Minimal),
+        ("cmd", UiPreset::Cmd),
+        ("powershell", UiPreset::PowerShell),
+    ] {
+        assert_eq!(config(&format!("ui_preset {raw}\n")).ui_preset, expected);
+    }
+    assert_eq!(errors("ui_preset unknown\n").len(), 1);
+
+    assert_eq!(
+        config("window_corner_radius auto\n").window_corner_radius,
+        None
+    );
+    assert_eq!(
+        config("window_corner_radius 14\n").window_corner_radius,
+        Some(14.0)
+    );
+    assert_eq!(
+        config("window_corner_radius 0\n").window_corner_radius,
+        Some(0.0)
+    );
+    assert_eq!(
+        config("window_corner_radius 32\n").window_corner_radius,
+        Some(32.0)
+    );
+    assert_eq!(errors("window_corner_radius -2\n").len(), 1);
+    assert_eq!(errors("window_corner_radius 40\n").len(), 1);
+    assert_eq!(errors("window_corner_radius round\n").len(), 1);
 }
 
 #[test]

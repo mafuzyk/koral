@@ -174,7 +174,15 @@ fn fs_main(in: Varying) -> @location(0) vec4<f32> {
     let mode = in.shape.w;
     let radius = in.shape.z;
     var coverage = 1.0;
-    if mode > 4.5 {
+    if mode > 5.5 {
+        let thickness = in.shape.x;
+        let half_size = in.rect.zw * 0.5;
+        let offset = abs(in.pixel - in.rect.xy - half_size) - half_size + vec2<f32>(radius);
+        let distance = length(max(offset, vec2<f32>(0.0))) + min(max(offset.x, offset.y), 0.0) - radius;
+        let outer = clamp(0.5 - distance, 0.0, 1.0);
+        let inner = clamp(0.5 - (distance + thickness), 0.0, 1.0);
+        coverage = clamp(outer - inner, 0.0, 1.0);
+    } else if mode > 4.5 {
         // The box ends half a stroke past the radius, which is how the stroke width gets here.
         let half_stroke = in.rect.z - radius;
         let distance = abs(length(in.pixel - in.shape.xy) - radius) - half_stroke;
@@ -204,6 +212,16 @@ fn fs_main(in: Varying) -> @location(0) vec4<f32> {
     return vec4<f32>(in.color.rgb * alpha, alpha);
 }
 
+@fragment
+fn fs_window_mask(in: Varying) -> @location(0) vec4<f32> {
+    let radius = in.shape.z;
+    let half_size = in.rect.zw * 0.5;
+    let offset = abs(in.pixel - in.rect.xy - half_size) - half_size + vec2<f32>(radius);
+    let distance = length(max(offset, vec2<f32>(0.0))) + min(max(offset.x, offset.y), 0.0) - radius;
+    let coverage = clamp(0.5 - distance, 0.0, 1.0);
+    return vec4<f32>(coverage, coverage, coverage, coverage);
+}
+
 @group(1) @binding(0) var picture: texture_2d<f32>;
 @group(1) @binding(1) var picture_sampler: sampler;
 
@@ -223,6 +241,14 @@ pub enum Shape {
     Rounded { radius: f32 },
     Gear { radius: f32 },
     Arc { x: f32, y: f32, radius: f32 },
+    RoundedBorder { radius: f32, thickness: f32 },
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct WindowOutline {
+    pub corner_radius: f32,
+    pub border_color: [f32; 4],
+    pub border_width: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -247,7 +273,7 @@ impl Quad {
         }
     }
 
-    fn floats(&self) -> [f32; 12] {
+    pub fn floats(&self) -> [f32; 12] {
         let [r, g, b, a] = self.color;
         let (cx, cy, radius, mode) = match self.shape {
             Shape::Plain => (0.0, 0.0, 0.0, 0.0),
@@ -256,6 +282,7 @@ impl Quad {
             Shape::Rounded { radius } => (0.0, 0.0, radius, 3.0),
             Shape::Gear { radius } => (0.0, 0.0, radius, 4.0),
             Shape::Arc { x, y, radius } => (x, y, radius, 5.0),
+            Shape::RoundedBorder { radius, thickness } => (thickness, 0.0, radius, 6.0),
         };
         [
             self.x,
@@ -410,6 +437,7 @@ pub struct Cell {
 pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    mask_pipeline: wgpu::RenderPipeline,
     picture_pipeline: wgpu::RenderPipeline,
     picture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -795,6 +823,25 @@ impl Renderer {
             ],
         });
         let pipeline = pipeline(&device, &shader, format, &[Some(&layout)], "fs_main");
+        let mask_pipeline = pipeline_with_blend(
+            &device,
+            &shader,
+            format,
+            &[Some(&layout)],
+            "fs_window_mask",
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::SrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::SrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            },
+        );
         let picture_pipeline = self::pipeline(
             &device,
             &shader,
@@ -821,6 +868,7 @@ impl Renderer {
         Ok(Self {
             config,
             pipeline,
+            mask_pipeline,
             picture_pipeline,
             picture_layout,
             sampler,
@@ -983,6 +1031,7 @@ impl Renderer {
         lines: &[TextLine],
         clip: Clip,
         clear: [f32; 4],
+        outline: WindowOutline,
         cost: &mut lag::Cost,
     ) {
         let text_from = Instant::now();
@@ -1160,15 +1209,54 @@ impl Renderer {
         let boxes = drawn
             .iter()
             .map(|p| Quad::new(p.x, p.y, p.width, p.height, p.crop));
+        let apply_mask =
+            outline.corner_radius > 0.5 && self.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
+        let apply_border = outline.border_color[3] > 0.0 && outline.border_width > 0.0;
+        let mut extra = Vec::with_capacity(2);
+        let mask_index = if apply_mask {
+            let idx = (quads.len() + drawn.len() + extra.len()) as u32;
+            extra.push(Quad {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: height as f32,
+                color: [1.0, 1.0, 1.0, 1.0],
+                shape: Shape::Rounded {
+                    radius: outline.corner_radius,
+                },
+            });
+            Some(idx)
+        } else {
+            None
+        };
+        let border_index = if apply_border {
+            let idx = (quads.len() + drawn.len() + extra.len()) as u32;
+            extra.push(Quad {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: height as f32,
+                color: outline.border_color,
+                shape: Shape::RoundedBorder {
+                    radius: if apply_mask { outline.corner_radius } else { 0.0 },
+                    thickness: outline.border_width,
+                },
+            });
+            Some(idx)
+        } else {
+            None
+        };
+        let total_quads = quads.len() + drawn.len() + extra.len();
         let instances: Vec<u8> = quads
             .iter()
             .copied()
             .chain(boxes)
+            .chain(extra)
             .flat_map(|quad| quad.floats())
             .flat_map(|value| value.to_ne_bytes())
             .collect();
         if instances.len() as u64 > self.quads.size() {
-            self.quads = quad_buffer(&self.device, (quads.len() + drawn.len()) * 2);
+            self.quads = quad_buffer(&self.device, total_quads * 2);
         }
         self.queue.write_buffer(&self.quads, 0, &instances);
 
@@ -1238,6 +1326,21 @@ impl Renderer {
                 .render(&self.atlas, &self.viewport, &mut pass)
                 .expect("render text");
             layer(&mut pass, &above);
+            if mask_index.is_some() || border_index.is_some() {
+                pass.set_scissor_rect(0, 0, width, height);
+            }
+            if let Some(idx) = mask_index {
+                pass.set_pipeline(&self.mask_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, self.quads.slice(..));
+                pass.draw(0..4, idx..idx + 1);
+            }
+            if let Some(idx) = border_index {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, self.quads.slice(..));
+                pass.draw(0..4, idx..idx + 1);
+            }
         }
         self.queue.submit(Some(encoder.finish()));
         self.window.pre_present_notify();
@@ -1253,6 +1356,24 @@ fn pipeline(
     format: wgpu::TextureFormat,
     groups: &[Option<&wgpu::BindGroupLayout>],
     fragment: &str,
+) -> wgpu::RenderPipeline {
+    pipeline_with_blend(
+        device,
+        shader,
+        format,
+        groups,
+        fragment,
+        wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+    )
+}
+
+fn pipeline_with_blend(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    groups: &[Option<&wgpu::BindGroupLayout>],
+    fragment: &str,
+    blend: wgpu::BlendState,
 ) -> wgpu::RenderPipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
@@ -1282,7 +1403,7 @@ fn pipeline(
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),

@@ -7,12 +7,13 @@ use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::Rgb;
 use glyphon::{Style, Weight};
 use koral::blocks::Activity;
+use koral::config::UiPreset;
 use koral::fonts::Coverage;
 use koral::frame::{
     Chrome, CursorView, Frame, TabView, Underline, draw_chrome, draw_terminal, draw_terminal_in,
     underline,
 };
-use koral::render::{Face, LineCache, MAX_CACHED_LINES, Quad, attrs, rgba, surface_format};
+use koral::render::{Face, LineCache, MAX_CACHED_LINES, Quad, Shape, attrs, rgba, surface_format};
 use koral::session::Session;
 use koral::theme::Theme;
 use koral::view::rows;
@@ -61,6 +62,7 @@ fn layout() -> koral::frame::Layout {
         scale: 1.0,
         padding: 0.0,
         cell,
+        preset: UiPreset::Koral,
     }
 }
 
@@ -77,6 +79,7 @@ fn picture_layout() -> koral::frame::Layout {
         scale: 1.0,
         padding: 0.0,
         cell,
+        preset: UiPreset::Koral,
     }
 }
 
@@ -549,7 +552,10 @@ fn a_rung_tab_shows_a_mark() {
             hovered_close: false,
             hovered_new: false,
             hovered_settings: false,
+            hovered_control: None,
             settings_open: false,
+            focused: true,
+            maximized: false,
             bar: &bar,
         };
         let mut frame = Frame::default();
@@ -583,7 +589,10 @@ fn tab_progress_draws_bottom_indicator_quad() {
             hovered_close: false,
             hovered_new: false,
             hovered_settings: false,
+            hovered_control: None,
             settings_open: false,
+            focused: true,
+            maximized: false,
             bar: &bar,
         };
         let mut frame = Frame::default();
@@ -1092,4 +1101,81 @@ fn a_glyph_missing_from_the_primary_face_splits_so_following_text_stays_aligned(
             (2, "ão ok".to_string())
         ]
     );
+}
+
+#[test]
+fn all_ui_presets_draw_chrome_and_respect_corner_radius_guards() {
+    use koral::preset::{effective_corner_radius, style};
+    use koral::tabs::{WindowControl, layout_with_style};
+
+    assert_eq!(effective_corner_radius(UiPreset::MacOs, None, false, false), 12.0);
+    assert_eq!(effective_corner_radius(UiPreset::MacOs, Some(18.0), false, false), 18.0);
+    assert_eq!(effective_corner_radius(UiPreset::MacOs, Some(18.0), true, false), 0.0);
+    assert_eq!(effective_corner_radius(UiPreset::MacOs, Some(18.0), false, true), 0.0);
+
+    let border_quad = Quad {
+        x: 0.0,
+        y: 0.0,
+        width: 800.0,
+        height: 600.0,
+        color: [1.0, 1.0, 1.0, 0.2],
+        shape: Shape::RoundedBorder {
+            radius: 12.0,
+            thickness: 1.5,
+        },
+    };
+    let floats = border_quad.floats();
+    assert_eq!(floats[8], 1.5);
+    assert_eq!(floats[10], 12.0);
+    assert_eq!(floats[11], 6.0);
+
+    let tab = |title: &str| TabView {
+        title: title.to_string(),
+        activity: Activity::Idle,
+        confirming: false,
+        rang: false,
+        progress: None,
+    };
+    for &preset in &[
+        UiPreset::Koral,
+        UiPreset::MacOs,
+        UiPreset::Windows,
+        UiPreset::Gnome,
+        UiPreset::Minimal,
+        UiPreset::Cmd,
+        UiPreset::PowerShell,
+    ] {
+        let view_layout = koral::frame::Layout {
+            preset,
+            ..layout()
+        };
+        for count in [1usize, 3] {
+            let views: Vec<TabView> = (0..count).map(|i| tab(&format!("tab-{i}"))).collect();
+            let bar = layout_with_style(count, 800.0, style(preset).strip_height, 1.0, preset, true);
+            let chrome = Chrome {
+                tabs: &views,
+                active: 0,
+                hovered: None,
+                hovered_close: false,
+                hovered_new: false,
+                hovered_settings: false,
+                hovered_control: Some(WindowControl::Close),
+                settings_open: false,
+                focused: count == 1,
+                maximized: false,
+                bar: &bar,
+            };
+            let mut frame = Frame::default();
+            draw_chrome(&mut frame, &chrome, view_layout, &Theme::default());
+            assert!(!frame.quads.is_empty(), "preset {preset:?} produced no quads");
+            assert!(
+                frame
+                    .lines
+                    .iter()
+                    .flat_map(|l| &l.spans)
+                    .any(|s| s.text.contains("tab-0")),
+                "preset {preset:?} missing active tab title"
+            );
+        }
+    }
 }

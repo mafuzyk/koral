@@ -10,25 +10,23 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 
 use crate::blocks::{Activity, Block, BlockStore};
 use crate::boxes;
-use crate::config::Config;
+use crate::config::{Config, UiPreset};
 use crate::diff::{DiffLine, DiffTag};
 use crate::fonts::Coverage;
 use crate::format;
 use crate::graphics::Graphics;
 use crate::links::Link;
+use crate::preset::{self, ControlsKind, TabStyle};
 use crate::render::{Cell, Clip, Picture, Pictures, Quad, Shape, Span, TextLine, rgba};
 use crate::settings::{
     FIELDS, FormRow, Kind, Picker, PickerKind, Settings, SettingsView, display_value, form_rows,
     visible,
 };
 use crate::splits::Divider;
-use crate::tabs::{Bar, CLOSE_ZONE, Rect};
+use crate::tabs::{Bar, CLOSE_ZONE, Rect, WindowControl};
 use crate::theme::{Theme, mix, theme_name};
 use crate::view::{Row, pinned, placed, without_anchors};
 
-const STRIP_HEIGHT: f32 = 38.0;
-const TAB_TOP: f32 = 6.0;
-const TAB_RADIUS: f32 = 10.0;
 const GUTTER_CELLS: f32 = 2.0;
 const SEARCH_COLUMNS: f32 = 36.0;
 const PANEL_INSET: f32 = 12.0;
@@ -41,11 +39,12 @@ pub struct Layout {
     pub scale: f32,
     pub padding: f32,
     pub cell: Cell,
+    pub preset: UiPreset,
 }
 
 impl Layout {
     pub fn strip(&self) -> f32 {
-        STRIP_HEIGHT * self.scale
+        preset::style(self.preset).strip_height * self.scale
     }
 
     pub fn left(&self) -> f32 {
@@ -225,7 +224,10 @@ pub struct Chrome<'a> {
     pub hovered_close: bool,
     pub hovered_new: bool,
     pub hovered_settings: bool,
+    pub hovered_control: Option<WindowControl>,
     pub settings_open: bool,
+    pub focused: bool,
+    pub maximized: bool,
     pub bar: &'a Bar,
 }
 
@@ -955,7 +957,7 @@ pub fn draw_diff_overlay(
         height,
         color: rgba(mix(theme.background, theme.foreground, 0.06), 0.98),
         shape: Shape::Rounded {
-            radius: 10.0 * scale,
+            radius: preset::style(layout.preset).panel_radius * scale,
         },
     });
 
@@ -1061,7 +1063,7 @@ fn bottom_panel(frame: &mut Frame, columns: f32, layout: Layout, theme: &Theme) 
         height,
         color: rgba(mix(theme.background, theme.foreground, 0.08), 1.0),
         shape: Shape::Rounded {
-            radius: 10.0 * scale,
+            radius: preset::style(layout.preset).panel_radius * scale,
         },
     });
     (x, width, y + (height - cell.height) / 2.0)
@@ -1526,6 +1528,7 @@ pub fn draw_settings(
     ));
 
     // Left panel container
+    let style = preset::style(layout.preset);
     frame.quads.push(Quad {
         x: view.left.x,
         y: view.left.y,
@@ -1533,7 +1536,7 @@ pub fn draw_settings(
         height: view.left.height,
         color: rgba(mix(theme.background, theme.foreground, 0.04), 1.0),
         shape: Shape::Rounded {
-            radius: 10.0 * scale,
+            radius: style.panel_radius * scale,
         },
     });
 
@@ -1635,9 +1638,14 @@ fn draw_form(
                 let field = FIELDS[index];
                 let selected = index == settings.selected;
                 if selected {
-                    frame
-                        .quads
-                        .push(selected_row(view.left, top, view.row_height, scale, theme));
+                    frame.quads.push(selected_row(
+                        view.left,
+                        top,
+                        view.row_height,
+                        scale,
+                        preset::style(layout.preset).control_radius * scale,
+                        theme,
+                    ));
                     frame.quads.push(Quad::new(
                         view.left.x + 5.0 * scale,
                         top + 5.0 * scale,
@@ -1661,7 +1669,7 @@ fn draw_form(
 
                 let right = view.left.x + view.left.width - inset;
                 match (field.kind, settings.editing.as_ref().filter(|_| selected)) {
-                    (Kind::Number { .. } | Kind::Choice(_), _) => {
+                    (Kind::Number { .. } | Kind::OptionalNumber { .. } | Kind::Choice(_), _) => {
                         let text = display_value(index, config);
                         if let Some((less_x, more_x)) = view.arrows(field.kind) {
                             for (ax, arrow) in [(less_x, "‹"), (more_x, "›")] {
@@ -1803,16 +1811,21 @@ fn draw_form(
     }
 }
 
-fn selected_row(box_rect: Rect, top: f32, row_height: f32, scale: f32, theme: &Theme) -> Quad {
+fn selected_row(
+    box_rect: Rect,
+    top: f32,
+    row_height: f32,
+    scale: f32,
+    radius: f32,
+    theme: &Theme,
+) -> Quad {
     Quad {
         x: box_rect.x + 4.0 * scale,
         y: top + 2.0 * scale,
         width: box_rect.width - 8.0 * scale,
         height: row_height - 4.0 * scale,
         color: rgba(theme.foreground, 0.08),
-        shape: Shape::Rounded {
-            radius: 7.0 * scale,
-        },
+        shape: Shape::Rounded { radius },
     }
 }
 
@@ -1827,6 +1840,7 @@ fn draw_picker(
     theme: &Theme,
 ) {
     let scale = layout.scale;
+    let style = preset::style(layout.preset);
     let inset = view.inset();
     let small_cell = layout.cell.width * 0.82;
     let left_clip = Some([view.left.x, view.left.y, view.left.width, view.left.height]);
@@ -1840,7 +1854,7 @@ fn draw_picker(
         height: view.row_height - 6.0 * scale,
         color: rgba(mix(theme.background, theme.foreground, 0.09), 1.0),
         shape: Shape::Rounded {
-            radius: 6.0 * scale,
+            radius: style.control_radius * scale,
         },
     });
     let search_y = view.left.y + (view.row_height - layout.cell.height) / 2.0;
@@ -1889,9 +1903,14 @@ fn draw_picker(
                 let top = view.left.y + (row + 1) as f32 * view.row_height;
                 let y = top + (view.row_height - layout.cell.height) / 2.0;
                 if index == picker.selected {
-                    frame
-                        .quads
-                        .push(selected_row(view.left, top, view.row_height, scale, theme));
+                    frame.quads.push(selected_row(
+                        view.left,
+                        top,
+                        view.row_height,
+                        scale,
+                        style.control_radius * scale,
+                        theme,
+                    ));
                 }
                 let color = if found[index] == config.font {
                     theme.accent
@@ -1930,9 +1949,14 @@ fn draw_picker(
                 let top = view.left.y + (row + 1) as f32 * view.row_height;
                 let y = top + (view.row_height - layout.cell.height) / 2.0;
                 if index == picker.selected {
-                    frame
-                        .quads
-                        .push(selected_row(view.left, top, view.row_height, scale, theme));
+                    frame.quads.push(selected_row(
+                        view.left,
+                        top,
+                        view.row_height,
+                        scale,
+                        style.control_radius * scale,
+                        theme,
+                    ));
                 }
                 let color = if info.id == current_id {
                     theme.accent
@@ -1990,6 +2014,7 @@ fn draw_preview_column(
     let line_h = layout.cell.height;
     let clip = Some([right.x, right.y, right.width, right.height]);
 
+    let style = preset::style(layout.preset);
     frame.quads.push(Quad {
         x: right.x,
         y: right.y,
@@ -1997,7 +2022,7 @@ fn draw_preview_column(
         height: right.height,
         color: rgba(mix(theme.background, theme.foreground, 0.04), 1.0),
         shape: Shape::Rounded {
-            radius: 10.0 * scale,
+            radius: style.panel_radius * scale,
         },
     });
 
@@ -2040,7 +2065,7 @@ fn draw_preview_column(
         height: term_h,
         color: rgba(theme.background, 1.0),
         shape: Shape::Rounded {
-            radius: 8.0 * scale,
+            radius: style.control_radius * scale,
         },
     });
 
@@ -2189,42 +2214,357 @@ fn draw_preview_column(
 
 pub fn draw_chrome(frame: &mut Frame, chrome: &Chrome<'_>, layout: Layout, theme: &Theme) {
     let scale = layout.scale;
+    let style = preset::style(layout.preset);
     let strip = layout.strip();
-    let top = TAB_TOP * scale;
-    let radius = TAB_RADIUS * scale;
+    let top = style.tab_top * scale;
+    let radius = style.tab_radius * scale;
     let active = chrome.bar.tabs.get(chrome.active).copied().unwrap_or(Rect {
         x: 0.0,
         y: 0.0,
         width: 0.0,
         height: 0.0,
     });
-    shade_around_tab(frame, active, layout.width, strip, top, radius);
+
+    let sep_color = match style.tab_style {
+        TabStyle::CmdClassic => rgba(theme.foreground, 0.22),
+        TabStyle::PowerShellBar => rgba(theme.accent, 0.35),
+        _ => rgba(theme.foreground, 0.11),
+    };
+
+    match style.tab_style {
+        TabStyle::KoralCutout | TabStyle::WindowsFluent => {
+            shade_around_tab(frame, active, layout.width, strip, top, radius);
+            if style.tab_style == TabStyle::WindowsFluent {
+                for (index, rect) in chrome.bar.tabs.iter().enumerate() {
+                    let next_active = index + 1 == chrome.active;
+                    if index != chrome.active && !next_active && index + 1 < chrome.bar.tabs.len() {
+                        frame.quads.push(Quad::new(
+                            rect.x + rect.width - scale * 0.5,
+                            top + 6.0 * scale,
+                            scale.max(1.0),
+                            (strip - top - 12.0 * scale).max(4.0),
+                            rgba(theme.foreground, 0.14),
+                        ));
+                    }
+                }
+            }
+        }
+        TabStyle::MacOsUnified | TabStyle::GnomeAdwaita => {
+            frame.quads.push(Quad::new(
+                0.0,
+                0.0,
+                layout.width,
+                strip,
+                rgba(mix(theme.background, theme.foreground, 0.06), 0.94),
+            ));
+        }
+        TabStyle::MinimalFlat => {
+            frame.quads.push(Quad::new(
+                0.0,
+                0.0,
+                layout.width,
+                strip,
+                rgba(mix(theme.background, theme.foreground, 0.04), 0.9),
+            ));
+        }
+        TabStyle::CmdClassic => {
+            frame.quads.push(Quad::new(
+                0.0,
+                0.0,
+                layout.width,
+                strip,
+                rgba(mix(theme.background, theme.foreground, 0.08), 1.0),
+            ));
+        }
+        TabStyle::PowerShellBar => {
+            frame.quads.push(Quad::new(
+                0.0,
+                0.0,
+                layout.width,
+                strip,
+                rgba(mix(theme.background, theme.accent, 0.12), 0.96),
+            ));
+        }
+    }
+
+    if style.header_separator {
+        let sep_h = scale.max(1.0);
+        frame.quads.push(Quad::new(
+            0.0,
+            strip - sep_h,
+            layout.width,
+            sep_h,
+            sep_color,
+        ));
+    }
+
+    if let (Some(badge_rect), Some(badge_text)) = (chrome.bar.badge, style.badge) {
+        draw_badge(
+            frame,
+            badge_rect,
+            badge_text,
+            style.tab_style == TabStyle::PowerShellBar,
+            style.control_radius * scale,
+            layout,
+            theme,
+        );
+    }
+
+    let single_centered = style.center_single_title && chrome.tabs.len() == 1;
+    let bar_top = if matches!(
+        style.tab_style,
+        TabStyle::KoralCutout | TabStyle::WindowsFluent
+    ) {
+        top
+    } else {
+        0.0
+    };
 
     for (index, (tab, rect)) in chrome.tabs.iter().zip(&chrome.bar.tabs).enumerate() {
         let is_active = index == chrome.active;
         let hovered = chrome.hovered == Some(index);
-        if hovered && !is_active {
-            let inset = 3.0 * scale;
-            frame.quads.push(Quad {
-                x: rect.x + inset,
-                y: top + inset,
-                width: rect.width - inset * 2.0,
-                height: strip - top - inset * 2.0,
-                color: rgba(theme.foreground, 0.07),
-                shape: Shape::Rounded {
-                    radius: 6.0 * scale,
-                },
-            });
+        match style.tab_style {
+            TabStyle::KoralCutout | TabStyle::WindowsFluent => {
+                if hovered && !is_active {
+                    let inset = 3.0 * scale;
+                    frame.quads.push(Quad {
+                        x: rect.x + inset,
+                        y: top + inset,
+                        width: rect.width - inset * 2.0,
+                        height: strip - top - inset * 2.0,
+                        color: rgba(theme.foreground, 0.07),
+                        shape: Shape::Rounded {
+                            radius: style.control_radius * scale,
+                        },
+                    });
+                }
+            }
+            TabStyle::MacOsUnified | TabStyle::GnomeAdwaita => {
+                if !single_centered {
+                    let inset_x = 2.0 * scale;
+                    let inset_y = if style.tab_style == TabStyle::MacOsUnified {
+                        5.0 * scale
+                    } else {
+                        6.0 * scale
+                    };
+                    let fill = if is_active {
+                        Some(rgba(theme.foreground, 0.12))
+                    } else if hovered {
+                        Some(rgba(theme.foreground, 0.06))
+                    } else {
+                        None
+                    };
+                    if let Some(color) = fill {
+                        frame.quads.push(Quad {
+                            x: rect.x + inset_x,
+                            y: inset_y,
+                            width: (rect.width - inset_x * 2.0).max(2.0),
+                            height: (strip - inset_y * 2.0).max(2.0),
+                            color,
+                            shape: Shape::Rounded { radius },
+                        });
+                    }
+                }
+            }
+            TabStyle::MinimalFlat => {
+                if is_active {
+                    frame.quads.push(Quad::new(
+                        rect.x,
+                        0.0,
+                        rect.width,
+                        strip,
+                        rgba(theme.foreground, 0.06),
+                    ));
+                    let bar_h = (2.0 * scale).max(2.0);
+                    frame.quads.push(Quad::new(
+                        rect.x,
+                        strip - bar_h,
+                        rect.width,
+                        bar_h,
+                        rgba(theme.accent, 1.0),
+                    ));
+                } else if hovered {
+                    frame.quads.push(Quad::new(
+                        rect.x,
+                        0.0,
+                        rect.width,
+                        strip,
+                        rgba(theme.foreground, 0.04),
+                    ));
+                }
+            }
+            TabStyle::CmdClassic | TabStyle::PowerShellBar => {
+                let is_ps = style.tab_style == TabStyle::PowerShellBar;
+                let tab_y = if is_ps { 4.0 * scale } else { 3.0 * scale };
+                let tab_h = (strip - tab_y).max(2.0);
+                if is_active {
+                    frame.quads.push(Quad {
+                        x: rect.x,
+                        y: tab_y,
+                        width: rect.width,
+                        height: tab_h,
+                        color: rgba(theme.background, 1.0),
+                        shape: Shape::Rounded {
+                            radius: if is_ps { 3.0 * scale } else { 0.0 },
+                        },
+                    });
+                    let stripe_h = (2.0 * scale).max(2.0);
+                    frame.quads.push(Quad::new(
+                        rect.x,
+                        tab_y,
+                        rect.width,
+                        stripe_h,
+                        rgba(theme.accent, 1.0),
+                    ));
+                } else {
+                    if hovered {
+                        frame.quads.push(Quad::new(
+                            rect.x,
+                            tab_y,
+                            rect.width,
+                            tab_h,
+                            rgba(theme.foreground, 0.07),
+                        ));
+                    }
+                    if index + 1 != chrome.active && index + 1 < chrome.bar.tabs.len() {
+                        frame.quads.push(Quad::new(
+                            rect.x + rect.width - scale * 0.5,
+                            tab_y + 4.0 * scale,
+                            scale.max(1.0),
+                            (tab_h - 8.0 * scale).max(2.0),
+                            rgba(theme.foreground, 0.16),
+                        ));
+                    }
+                }
+            }
         }
 
-        let y = (top + strip - layout.cell.height) / 2.0;
-        let (glyph, glyph_color) = match tab.activity {
-            Activity::Running => ("●", theme.accent),
-            Activity::Succeeded => ("✓", theme.success),
-            Activity::Failed => ("✗", theme.failure),
-            Activity::Idle => ("", theme.muted),
-        };
-        let small_cell = layout.cell.width * 0.82;
+        draw_tab_content(
+            frame,
+            tab,
+            *rect,
+            bar_top,
+            strip,
+            is_active,
+            hovered,
+            chrome.hovered_close,
+            single_centered,
+            layout,
+            theme,
+        );
+    }
+
+    draw_window_controls(frame, chrome, style.controls_kind, style.control_radius * scale, strip, layout, theme);
+    draw_gear_button(
+        frame,
+        chrome.bar.settings,
+        bar_top,
+        strip,
+        chrome.hovered_settings || chrome.settings_open,
+        style.control_radius * scale,
+        scale,
+        theme,
+    );
+    draw_plus_button(
+        frame,
+        chrome.bar.new_tab,
+        bar_top,
+        strip,
+        chrome.hovered_new,
+        style.control_radius * scale,
+        layout,
+        theme,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tab_content(
+    frame: &mut Frame,
+    tab: &TabView,
+    rect: Rect,
+    top: f32,
+    strip: f32,
+    is_active: bool,
+    hovered: bool,
+    hovered_close: bool,
+    centered_single: bool,
+    layout: Layout,
+    theme: &Theme,
+) {
+    let scale = layout.scale;
+    let y = (top + strip - layout.cell.height) / 2.0;
+    let (glyph, glyph_color) = match tab.activity {
+        Activity::Running => ("●", theme.accent),
+        Activity::Succeeded => ("✓", theme.success),
+        Activity::Failed => ("✗", theme.failure),
+        Activity::Idle => ("", theme.muted),
+    };
+    let small_cell = layout.cell.width * 0.82;
+    let title = if tab.confirming {
+        "Press again to end it"
+    } else {
+        tab.title.as_str()
+    };
+    let color = match (tab.confirming, is_active) {
+        (true, _) => theme.failure,
+        (false, true) => theme.foreground,
+        (false, false) => theme.muted,
+    };
+
+    if centered_single && !tab.confirming {
+        let mut prefix_cells = 0usize;
+        if !glyph.is_empty() {
+            prefix_cells += 2;
+        }
+        if tab.rang {
+            prefix_cells += 2;
+        }
+        let max_chars = ((rect.width - 24.0 * scale) / small_cell).max(1.0) as usize;
+        let shown = fit(title, max_chars.saturating_sub(prefix_cells).max(1));
+        let total_w = (prefix_cells + shown.chars().count()) as f32 * small_cell;
+        let mut x = rect.x + ((rect.width - total_w) * 0.5).max(8.0 * scale);
+        if !glyph.is_empty() {
+            frame.lines.push(TextLine {
+                x,
+                y,
+                small: true,
+                spans: vec![Span::plain(glyph, glyph_color)],
+                clip: None,
+            });
+            x += small_cell * 2.0;
+        }
+        if tab.rang {
+            frame.lines.push(TextLine {
+                x,
+                y,
+                small: true,
+                spans: vec![Span::plain("!", theme.accent)],
+                clip: None,
+            });
+            x += small_cell * 2.0;
+        }
+        frame.lines.push(TextLine {
+            x,
+            y,
+            small: true,
+            spans: vec![Span::plain(shown, color)],
+            clip: None,
+        });
+        if hovered {
+            let close_color = if hovered_close {
+                theme.failure
+            } else {
+                theme.muted
+            };
+            frame.lines.push(TextLine {
+                x: rect.x + rect.width - 20.0 * scale,
+                y,
+                small: true,
+                spans: vec![Span::plain("×", close_color)],
+                clip: None,
+            });
+        }
+    } else {
         let mut x = rect.x + 12.0 * scale;
         if !glyph.is_empty() {
             frame.lines.push(TextLine {
@@ -2236,7 +2576,6 @@ pub fn draw_chrome(frame: &mut Frame, chrome: &Chrome<'_>, layout: Layout, theme
             });
             x += small_cell * 2.0;
         }
-
         if tab.rang {
             frame.lines.push(TextLine {
                 x,
@@ -2247,18 +2586,7 @@ pub fn draw_chrome(frame: &mut Frame, chrome: &Chrome<'_>, layout: Layout, theme
             });
             x += small_cell * 2.0;
         }
-
         let room = rect.x + rect.width - CLOSE_ZONE * scale - x;
-        let title = if tab.confirming {
-            "Press again to end it"
-        } else {
-            tab.title.as_str()
-        };
-        let color = match (tab.confirming, is_active) {
-            (true, _) => theme.failure,
-            (false, true) => theme.foreground,
-            (false, false) => theme.muted,
-        };
         frame.lines.push(TextLine {
             x,
             y,
@@ -2266,9 +2594,8 @@ pub fn draw_chrome(frame: &mut Frame, chrome: &Chrome<'_>, layout: Layout, theme
             spans: vec![Span::plain(fit(title, (room / small_cell) as usize), color)],
             clip: None,
         });
-
         if hovered || is_active {
-            let color = if hovered && chrome.hovered_close {
+            let close_color = if hovered && hovered_close {
                 theme.failure
             } else {
                 theme.muted
@@ -2277,68 +2604,362 @@ pub fn draw_chrome(frame: &mut Frame, chrome: &Chrome<'_>, layout: Layout, theme
                 x: rect.x + rect.width - 20.0 * scale,
                 y,
                 small: true,
+                spans: vec![Span::plain("×", close_color)],
+                clip: None,
+            });
+        }
+    }
+
+    if let Some(progress) = tab.progress {
+        let track_x = rect.x + 6.0 * scale;
+        let track_w = (rect.width - 12.0 * scale).max(0.0);
+        let bar_h = 2.0 * scale;
+        let bar_y = strip - bar_h;
+        let bar = match progress {
+            crate::marks::Progress::Clear => None,
+            crate::marks::Progress::Normal(pct) => Some((
+                track_x,
+                (track_w * (pct as f32 / 100.0)).max(2.0 * scale),
+                rgba(theme.accent, 0.95),
+            )),
+            crate::marks::Progress::Error(pct) => Some((
+                track_x,
+                (track_w * (pct as f32 / 100.0)).max(2.0 * scale),
+                rgba(theme.failure, 0.95),
+            )),
+            crate::marks::Progress::Paused(pct) => Some((
+                track_x,
+                (track_w * (pct as f32 / 100.0)).max(2.0 * scale),
+                rgba(theme.muted, 0.95),
+            )),
+            crate::marks::Progress::Indeterminate => Some((
+                track_x + track_w * 0.325,
+                (track_w * 0.35).max(8.0 * scale).min(track_w),
+                rgba(theme.accent, 0.85),
+            )),
+        };
+        if let Some((bx, bw, bar_color)) = bar {
+            frame.quads.push(Quad {
+                x: bx,
+                y: bar_y,
+                width: bw.min(track_w),
+                height: bar_h,
+                color: bar_color,
+                shape: Shape::Plain,
+            });
+        }
+    }
+}
+
+fn draw_badge(
+    frame: &mut Frame,
+    rect: Rect,
+    text: &str,
+    accent: bool,
+    radius: f32,
+    layout: Layout,
+    theme: &Theme,
+) {
+    let scale = layout.scale;
+    let small_cell = layout.cell.width * 0.82;
+    let pad_y = 5.0 * scale;
+    let box_h = (rect.height - pad_y * 2.0).max(layout.cell.height * 0.85);
+    let bg = if accent {
+        rgba(theme.accent, 0.22)
+    } else {
+        rgba(theme.foreground, 0.08)
+    };
+    let fg = if accent {
+        theme.accent
+    } else {
+        theme.foreground
+    };
+    frame.quads.push(Quad {
+        x: rect.x,
+        y: (rect.height - box_h) * 0.5,
+        width: rect.width,
+        height: box_h,
+        color: bg,
+        shape: Shape::Rounded { radius },
+    });
+    if !accent {
+        frame.quads.push(Quad {
+            x: rect.x,
+            y: (rect.height - box_h) * 0.5,
+            width: rect.width,
+            height: box_h,
+            color: rgba(theme.foreground, 0.24),
+            shape: Shape::RoundedBorder {
+                radius,
+                thickness: scale.max(1.0),
+            },
+        });
+    }
+    let text_w = text.chars().count() as f32 * small_cell;
+    frame.lines.push(TextLine {
+        x: rect.x + (rect.width - text_w) * 0.5,
+        y: (rect.height - layout.cell.height) * 0.5,
+        small: true,
+        spans: vec![Span::plain(text, fg)],
+        clip: None,
+    });
+}
+
+fn draw_window_controls(
+    frame: &mut Frame,
+    chrome: &Chrome<'_>,
+    kind: ControlsKind,
+    control_radius: f32,
+    strip: f32,
+    layout: Layout,
+    theme: &Theme,
+) {
+    if chrome.bar.controls.is_empty() || kind == ControlsKind::None {
+        return;
+    }
+    let scale = layout.scale;
+    let any_macos_hover = chrome.hovered_control.is_some();
+    for button in &chrome.bar.controls {
+        let hovered = chrome.hovered_control == Some(button.kind);
+        let cx = button.rect.x + button.rect.width * 0.5;
+        let cy = button.rect.y + strip * 0.5;
+        match kind {
+            ControlsKind::None => {}
+            ControlsKind::MacOs => {
+                let radius = 6.0 * scale;
+                let active_rgb = match button.kind {
+                    WindowControl::Close => Rgb {
+                        r: 255,
+                        g: 95,
+                        b: 86,
+                    },
+                    WindowControl::Minimize => Rgb {
+                        r: 255,
+                        g: 189,
+                        b: 46,
+                    },
+                    WindowControl::Maximize => Rgb {
+                        r: 39,
+                        g: 201,
+                        b: 63,
+                    },
+                };
+                let dot_rgb = if chrome.focused || any_macos_hover {
+                    active_rgb
+                } else {
+                    mix(theme.background, theme.foreground, 0.24)
+                };
+                frame.quads.push(Quad {
+                    x: cx - radius,
+                    y: cy - radius,
+                    width: radius * 2.0,
+                    height: radius * 2.0,
+                    color: rgba(dot_rgb, 1.0),
+                    shape: Shape::Rounded { radius },
+                });
+                if any_macos_hover {
+                    let glyph_rgb = Rgb {
+                        r: 45,
+                        g: 15,
+                        b: 15,
+                    };
+                    draw_control_glyph(
+                        frame,
+                        button.kind,
+                        cx,
+                        cy,
+                        3.5 * scale,
+                        chrome.maximized,
+                        layout,
+                        glyph_rgb,
+                    );
+                }
+            }
+            ControlsKind::Gnome => {
+                let radius = 11.0 * scale;
+                let bg = match (button.kind, hovered) {
+                    (WindowControl::Close, true) => rgba(theme.failure, 0.25),
+                    (_, true) => rgba(theme.foreground, 0.14),
+                    (_, false) => rgba(theme.foreground, 0.06),
+                };
+                frame.quads.push(Quad {
+                    x: cx - radius,
+                    y: cy - radius,
+                    width: radius * 2.0,
+                    height: radius * 2.0,
+                    color: bg,
+                    shape: Shape::Rounded { radius },
+                });
+                let fg = if hovered && button.kind == WindowControl::Close {
+                    theme.failure
+                } else if hovered {
+                    theme.foreground
+                } else {
+                    theme.muted
+                };
+                draw_control_glyph(
+                    frame,
+                    button.kind,
+                    cx,
+                    cy,
+                    4.5 * scale,
+                    chrome.maximized,
+                    layout,
+                    fg,
+                );
+            }
+            ControlsKind::Windows | ControlsKind::Classic => {
+                if hovered {
+                    let bg = if button.kind == WindowControl::Close {
+                        rgba(
+                            Rgb {
+                                r: 196,
+                                g: 43,
+                                b: 28,
+                            },
+                            0.95,
+                        )
+                    } else {
+                        rgba(theme.foreground, 0.10)
+                    };
+                    let inset = if kind == ControlsKind::Windows {
+                        0.0
+                    } else {
+                        3.0 * scale
+                    };
+                    frame.quads.push(Quad {
+                        x: button.rect.x + inset,
+                        y: button.rect.y + inset,
+                        width: (button.rect.width - inset * 2.0).max(2.0),
+                        height: (button.rect.height - inset * 2.0).max(2.0),
+                        color: bg,
+                        shape: Shape::Rounded {
+                            radius: if kind == ControlsKind::Windows {
+                                0.0
+                            } else {
+                                control_radius
+                            },
+                        },
+                    });
+                }
+                let fg = if hovered && button.kind == WindowControl::Close {
+                    Rgb {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                    }
+                } else if hovered {
+                    theme.foreground
+                } else {
+                    theme.muted
+                };
+                draw_control_glyph(
+                    frame,
+                    button.kind,
+                    cx,
+                    cy,
+                    4.5 * scale,
+                    chrome.maximized,
+                    layout,
+                    fg,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_control_glyph(
+    frame: &mut Frame,
+    kind: WindowControl,
+    cx: f32,
+    cy: f32,
+    half: f32,
+    maximized: bool,
+    layout: Layout,
+    color: Rgb,
+) {
+    let scale = layout.scale;
+    let stroke = (1.25 * scale).max(1.0);
+    let c = rgba(color, 1.0);
+    match kind {
+        WindowControl::Minimize => {
+            frame.quads.push(Quad::new(
+                cx - half,
+                cy - stroke * 0.5,
+                half * 2.0,
+                stroke,
+                c,
+            ));
+        }
+        WindowControl::Maximize => {
+            let size = half * 2.0;
+            frame.quads.push(Quad {
+                x: cx - half,
+                y: cy - half,
+                width: size,
+                height: size,
+                color: c,
+                shape: Shape::RoundedBorder {
+                    radius: if maximized { 1.0 * scale } else { 0.0 },
+                    thickness: stroke,
+                },
+            });
+            if maximized {
+                frame.quads.push(Quad::new(
+                    cx - half + 2.0 * scale,
+                    cy - half - 2.0 * scale,
+                    size,
+                    stroke,
+                    c,
+                ));
+                frame.quads.push(Quad::new(
+                    cx + half + 2.0 * scale - stroke,
+                    cy - half - 2.0 * scale,
+                    stroke,
+                    size,
+                    c,
+                ));
+            }
+        }
+        WindowControl::Close => {
+            let small_cell = layout.cell.width * 0.82;
+            frame.lines.push(TextLine {
+                x: cx - small_cell * 0.5,
+                y: cy - layout.cell.height * 0.5,
+                small: true,
                 spans: vec![Span::plain("×", color)],
                 clip: None,
             });
         }
-
-        if let Some(progress) = tab.progress {
-            let track_x = rect.x + 6.0 * scale;
-            let track_w = (rect.width - 12.0 * scale).max(0.0);
-            let bar_h = 2.0 * scale;
-            let bar_y = strip - bar_h;
-            let bar = match progress {
-                crate::marks::Progress::Clear => None,
-                crate::marks::Progress::Normal(pct) => Some((
-                    track_x,
-                    (track_w * (pct as f32 / 100.0)).max(2.0 * scale),
-                    rgba(theme.accent, 0.95),
-                )),
-                crate::marks::Progress::Error(pct) => Some((
-                    track_x,
-                    (track_w * (pct as f32 / 100.0)).max(2.0 * scale),
-                    rgba(theme.failure, 0.95),
-                )),
-                crate::marks::Progress::Paused(pct) => Some((
-                    track_x,
-                    (track_w * (pct as f32 / 100.0)).max(2.0 * scale),
-                    rgba(theme.muted, 0.95),
-                )),
-                crate::marks::Progress::Indeterminate => Some((
-                    track_x + track_w * 0.325,
-                    (track_w * 0.35).max(8.0 * scale).min(track_w),
-                    rgba(theme.accent, 0.85),
-                )),
-            };
-            if let Some((bx, bw, color)) = bar {
-                frame.quads.push(Quad {
-                    x: bx,
-                    y: bar_y,
-                    width: bw.min(track_w),
-                    height: bar_h,
-                    color,
-                    shape: Shape::Plain,
-                });
-            }
-        }
     }
+}
 
-    let gear = chrome.bar.settings;
-    let lit = chrome.hovered_settings || chrome.settings_open;
+#[allow(clippy::too_many_arguments)]
+fn draw_gear_button(
+    frame: &mut Frame,
+    gear: Rect,
+    top: f32,
+    strip: f32,
+    lit: bool,
+    control_radius: f32,
+    scale: f32,
+    theme: &Theme,
+) {
     if lit {
         let inset = 6.0 * scale;
         frame.quads.push(Quad {
             x: gear.x + inset,
             y: top + inset / 2.0,
-            width: gear.width - inset * 2.0,
-            height: strip - top - inset,
+            width: (gear.width - inset * 2.0).max(2.0),
+            height: (strip - top - inset).max(2.0),
             color: rgba(theme.foreground, 0.1),
             shape: Shape::Rounded {
-                radius: 6.0 * scale,
+                radius: control_radius,
             },
         });
     }
-    let radius = 9.0 * scale;
+    let radius = (9.0 * scale).min((strip - top) * 0.34);
     frame.quads.push(Quad {
         x: gear.x + gear.width / 2.0 - radius,
         y: (top + strip) / 2.0 - radius,
@@ -2347,9 +2968,33 @@ pub fn draw_chrome(frame: &mut Frame, chrome: &Chrome<'_>, layout: Layout, theme
         color: rgba(if lit { theme.foreground } else { theme.muted }, 1.0),
         shape: Shape::Gear { radius },
     });
+}
 
-    let plus = chrome.bar.new_tab;
-    let color = if chrome.hovered_new {
+fn draw_plus_button(
+    frame: &mut Frame,
+    plus: Rect,
+    top: f32,
+    strip: f32,
+    hovered: bool,
+    control_radius: f32,
+    layout: Layout,
+    theme: &Theme,
+) {
+    let scale = layout.scale;
+    if hovered {
+        let inset = 6.0 * scale;
+        frame.quads.push(Quad {
+            x: plus.x + inset,
+            y: top + inset / 2.0,
+            width: (plus.width - inset * 2.0).max(2.0),
+            height: (strip - top - inset).max(2.0),
+            color: rgba(theme.foreground, 0.1),
+            shape: Shape::Rounded {
+                radius: control_radius,
+            },
+        });
+    }
+    let color = if hovered {
         theme.foreground
     } else {
         theme.muted
@@ -2465,6 +3110,7 @@ mod tests {
                 width: 8.0,
                 height: 20.0,
             },
+            preset: UiPreset::Koral,
         };
         let mut frame = Frame::default();
         draw_consent(

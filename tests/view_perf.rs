@@ -272,6 +272,7 @@ fn frame_reset_keeps_lengths_zero_and_capacities_intact() {
             width: 8.0,
             height: 16.0,
         },
+        preset: koral::config::UiPreset::Koral,
     };
     let mut frame = Frame::default();
     let projected = rows(&fixture.session.term, &fixture.session.blocks);

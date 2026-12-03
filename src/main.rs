@@ -10,7 +10,7 @@ use alacritty_terminal::selection::Selection;
 use alacritty_terminal::term::{ClipboardType, TermMode};
 use koral::blink::Blink;
 use koral::blocks::Activity;
-use koral::config::{self, Args, Config, Launch, TabBarMode, USAGE};
+use koral::config::{self, Args, Config, Launch, TabBarMode, USAGE, WindowDecorations};
 use koral::diff::{self, DiffLine};
 use koral::fonts;
 use koral::frame::{self, Chrome, CursorView, Frame, Layout, PaneLayout, TabView};
@@ -22,12 +22,13 @@ use koral::links::{self, Link};
 use koral::matugen;
 use koral::notify::{self, Decision, Notifier};
 use koral::platform::clipboard::{Clipboard, Kind as ClipboardKind};
+use koral::preset::{self, ControlsPlacement};
 use koral::pty::{Geometry, Terminal, UserEvent};
-use koral::render::{Renderer, rgba};
+use koral::render::{Renderer, WindowOutline, rgba};
 use koral::search::Search;
 use koral::settings::{self, Command, FIELDS, Kind, Outcome, Settings, SettingsView, Zone};
 use koral::splits::{Axis, CloseResult, Dir, SplitTree};
-use koral::tabs::{self, Bar, Hit, Rect, Ring, Tabs};
+use koral::tabs::{self, Bar, Hit, Rect, Ring, Tabs, WindowControl};
 use koral::theme::Theme;
 use koral::view;
 use winit::application::ApplicationHandler;
@@ -40,9 +41,116 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::wayland::WindowAttributesExtWayland;
 #[cfg(target_os = "linux")]
 use winit::platform::x11::WindowAttributesExtX11;
-use winit::window::{CursorIcon, UserAttentionType, Window, WindowId};
+use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use winit::window::{CursorIcon, ResizeDirection, UserAttentionType, Window, WindowId};
 
 const CONFIRM_WINDOW: Duration = Duration::from_secs(3);
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
+
+#[cfg(target_os = "linux")]
+fn wayland_supports_ssd() -> bool {
+    use wayland_client::protocol::wl_registry;
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+
+    struct RegistryProbe {
+        ssd: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for RegistryProbe {
+        fn event(
+            state: &mut Self,
+            _: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global { interface, .. } = event
+                && interface == "zxdg_decoration_manager_v1"
+            {
+                state.ssd = true;
+            }
+        }
+    }
+
+    let Ok(conn) = Connection::connect_to_env() else {
+        return false;
+    };
+    let display = conn.display();
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let _registry = display.get_registry(&qh, ());
+    let mut probe = RegistryProbe { ssd: false };
+    let _ = queue.roundtrip(&mut probe);
+    probe.ssd
+}
+
+fn detect_native_ssd(event_loop: &ActiveEventLoop) -> bool {
+    let Ok(handle) = event_loop.display_handle() else {
+        return true;
+    };
+    match handle.as_raw() {
+        #[cfg(target_os = "linux")]
+        RawDisplayHandle::Wayland(_) => wayland_supports_ssd(),
+        _ => true,
+    }
+}
+
+fn csd_resize_direction(
+    cursor: (f32, f32),
+    width: f32,
+    height: f32,
+    edge: f32,
+    corner: f32,
+) -> Option<ResizeDirection> {
+    let (x, y) = cursor;
+    if width <= edge * 2.0 || height <= edge * 2.0 {
+        return None;
+    }
+    let left = x < edge;
+    let right = x >= width - edge;
+    let top = y < edge;
+    let bottom = y >= height - edge;
+    if !(left || right || top || bottom) {
+        return None;
+    }
+    let left_corner = x < corner;
+    let right_corner = x >= width - corner;
+    let top_corner = y < corner;
+    let bottom_corner = y >= height - corner;
+    Some(match (top, bottom, left, right) {
+        (true, _, true, _) => ResizeDirection::NorthWest,
+        (true, _, _, true) => ResizeDirection::NorthEast,
+        (_, true, true, _) => ResizeDirection::SouthWest,
+        (_, true, _, true) => ResizeDirection::SouthEast,
+        (true, _, _, _) if left_corner => ResizeDirection::NorthWest,
+        (true, _, _, _) if right_corner => ResizeDirection::NorthEast,
+        (_, true, _, _) if left_corner => ResizeDirection::SouthWest,
+        (_, true, _, _) if right_corner => ResizeDirection::SouthEast,
+        (_, _, true, _) if top_corner => ResizeDirection::NorthWest,
+        (_, _, true, _) if bottom_corner => ResizeDirection::SouthWest,
+        (_, _, _, true) if top_corner => ResizeDirection::NorthEast,
+        (_, _, _, true) if bottom_corner => ResizeDirection::SouthEast,
+        (true, _, _, _) => ResizeDirection::North,
+        (_, true, _, _) => ResizeDirection::South,
+        (_, _, true, _) => ResizeDirection::West,
+        (_, _, _, true) => ResizeDirection::East,
+        _ => return None,
+    })
+}
+
+fn resize_cursor_icon(dir: ResizeDirection) -> CursorIcon {
+    match dir {
+        ResizeDirection::North => CursorIcon::NResize,
+        ResizeDirection::South => CursorIcon::SResize,
+        ResizeDirection::East => CursorIcon::EResize,
+        ResizeDirection::West => CursorIcon::WResize,
+        ResizeDirection::NorthEast => CursorIcon::NeResize,
+        ResizeDirection::NorthWest => CursorIcon::NwResize,
+        ResizeDirection::SouthEast => CursorIcon::SeResize,
+        ResizeDirection::SouthWest => CursorIcon::SwResize,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Consent {
@@ -328,6 +436,8 @@ struct App {
     args: Args,
     startup_error: Option<String>,
     window: Option<Arc<Window>>,
+    supports_native_ssd: bool,
+    last_strip_click: Option<Instant>,
     refresh_millihertz: Option<u32>,
     term_name: Option<&'static str>,
     renderer: Option<Renderer>,
@@ -384,6 +494,8 @@ impl App {
             args,
             startup_error: None,
             window: None,
+            supports_native_ssd: false,
+            last_strip_click: None,
             refresh_millihertz: None,
             term_name: None,
             renderer: None,
@@ -422,6 +534,37 @@ impl App {
         }
     }
 
+    fn wants_native_decorations(&self) -> bool {
+        self.supports_native_ssd && self.config.window_decorations.requests_native()
+    }
+
+    fn is_native_ssd(&self) -> bool {
+        self.wants_native_decorations()
+            && self.window.as_ref().is_some_and(|w| w.is_decorated())
+    }
+
+    fn show_csd_controls(&self) -> bool {
+        !self.is_native_ssd()
+            && self.config.window_decorations.allows_csd_controls()
+            && preset::style(self.config.ui_preset).controls_placement != ControlsPlacement::None
+    }
+
+    fn csd_resize_under_cursor(&self) -> Option<ResizeDirection> {
+        let window = self.window.as_ref()?;
+        if self.is_native_ssd() || window.is_maximized() || window.fullscreen().is_some() {
+            return None;
+        }
+        let size = window.inner_size();
+        let scale = window.scale_factor() as f32;
+        csd_resize_direction(
+            self.cursor,
+            size.width as f32,
+            size.height as f32,
+            5.0 * scale,
+            12.0 * scale,
+        )
+    }
+
     fn layout(&self) -> Option<Layout> {
         let window = self.window.as_ref()?;
         let size = window.inner_size();
@@ -431,6 +574,7 @@ impl App {
             scale: window.scale_factor() as f32,
             padding: self.config.padding,
             cell: self.renderer.as_ref()?.cell(),
+            preset: self.config.ui_preset,
         })
     }
 
@@ -476,7 +620,9 @@ impl App {
     }
 
     fn divider_px(layout: Layout) -> f32 {
-        (2.0 * layout.scale).round().max(1.0)
+        (preset::style(layout.preset).divider_thickness * layout.scale)
+            .round()
+            .max(1.0)
     }
 
     fn geometry_for(rect: Rect, layout: Layout) -> Geometry {
@@ -499,10 +645,13 @@ impl App {
 
     fn bar(&self) -> Option<Bar> {
         let layout = self.layout()?;
-        Some(tabs::layout(
+        Some(tabs::layout_with_style(
             self.tabs.as_ref()?.len(),
             layout.width,
             layout.strip(),
+            layout.scale,
+            self.config.ui_preset,
+            self.show_csd_controls(),
         ))
     }
 
@@ -1103,15 +1252,14 @@ impl App {
             || config.font_size != self.config.font_size
             || (config.line_height - self.config.line_height).abs() > 1e-3;
         let present_changed = config.present_mode != self.config.present_mode;
+        let decorations_changed = config.window_decorations != self.config.window_decorations;
         self.source = source;
         self.notices
             .set_policies(config.clipboard_write, config.notifications);
-        if self.config.window_decorations != config.window_decorations
-            && let Some(window) = &self.window
-        {
-            window.set_decorations(config.window_decorations);
-        }
         self.config = config;
+        if decorations_changed && let Some(window) = &self.window {
+            window.set_decorations(self.wants_native_decorations());
+        }
         self.sync_sessions();
         self.theme = matugen::resolve_theme(self.config.matugen, self.config.theme.as_deref());
 
@@ -1157,15 +1305,14 @@ impl App {
         }
         let font_changed =
             config.face() != self.config.face() || config.font_size != self.config.font_size;
+        let decorations_changed = config.window_decorations != self.config.window_decorations;
         self.source = source;
         self.notices
             .set_policies(config.clipboard_write, config.notifications);
-        if self.config.window_decorations != config.window_decorations
-            && let Some(window) = &self.window
-        {
-            window.set_decorations(config.window_decorations);
-        }
         self.config = config;
+        if decorations_changed && let Some(window) = &self.window {
+            window.set_decorations(self.wants_native_decorations());
+        }
         if let Some(tabs) = &self.tabs {
             for tree in tabs.iter().filter_map(Tab::as_tree) {
                 for (_, terminal) in tree.iter() {
@@ -1936,6 +2083,17 @@ impl App {
             return;
         };
         match (hit_at(&bar, self.cursor), button) {
+            (Hit::Control(WindowControl::Close), MouseButton::Left) => event_loop.exit(),
+            (Hit::Control(WindowControl::Minimize), MouseButton::Left) => {
+                if let Some(window) = &self.window {
+                    window.set_minimized(true);
+                }
+            }
+            (Hit::Control(WindowControl::Maximize), MouseButton::Left) => {
+                if let Some(window) = &self.window {
+                    window.set_maximized(!window.is_maximized());
+                }
+            }
             (Hit::New, MouseButton::Left) => self.open_tab(),
             (Hit::Settings, MouseButton::Left) => self.toggle_settings(event_loop),
             (Hit::Close(index), MouseButton::Left) => self.request_close(index, event_loop),
@@ -1947,8 +2105,20 @@ impl App {
                 self.drag = Drag::Tab(index);
             }
             (Hit::Empty, MouseButton::Left) => {
-                if let Some(window) = &self.window {
-                    let _ = window.drag_window();
+                let now = Instant::now();
+                let is_double = self
+                    .last_strip_click
+                    .is_some_and(|prev| now.duration_since(prev) <= DOUBLE_CLICK_WINDOW);
+                if is_double {
+                    self.last_strip_click = None;
+                    if let Some(window) = &self.window {
+                        window.set_maximized(!window.is_maximized());
+                    }
+                } else {
+                    self.last_strip_click = Some(now);
+                    if let Some(window) = &self.window {
+                        let _ = window.drag_window();
+                    }
                 }
             }
             _ => {}
@@ -2147,7 +2317,11 @@ impl App {
                 }
             }
             Drag::None => {
-                if self.link.is_none()
+                if let Some(dir) = self.csd_resize_under_cursor() {
+                    if let Some(window) = &self.window {
+                        window.set_cursor(resize_cursor_icon(dir));
+                    }
+                } else if self.link.is_none()
                     && let Some(layout) = self.layout()
                     && let Some(tree) = self
                         .tabs
@@ -2171,6 +2345,10 @@ impl App {
                         };
                         window.set_cursor(icon);
                     }
+                } else if self.link.is_none()
+                    && let Some(window) = &self.window
+                {
+                    window.set_cursor(self.cursor_icon_under_pointer());
                 }
             }
         }
@@ -2425,6 +2603,14 @@ impl App {
         }
 
         let hit = hit_at(&bar, self.cursor);
+        let maximized = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.is_maximized());
+        let fullscreen = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.fullscreen().is_some());
         let chrome = Chrome {
             tabs: &views,
             active: tabs.active_index(),
@@ -2435,7 +2621,13 @@ impl App {
             hovered_close: matches!(hit, Hit::Close(_)),
             hovered_new: hit == Hit::New,
             hovered_settings: hit == Hit::Settings,
+            hovered_control: match hit {
+                Hit::Control(kind) => Some(kind),
+                _ => None,
+            },
             settings_open,
+            focused: self.focused,
+            maximized,
             bar: &bar,
         };
         if show_bar {
@@ -2502,6 +2694,27 @@ impl App {
             window.set_ime_cursor_area(PhysicalPosition::new(x, y), size);
             self.ime_cursor = cursor;
         }
+        let native_ssd = self.is_native_ssd();
+        let maximized_or_fullscreen = maximized || fullscreen;
+        let corner_radius = preset::effective_corner_radius(
+            self.config.ui_preset,
+            self.config.window_corner_radius,
+            native_ssd,
+            maximized_or_fullscreen,
+        ) * layout.scale;
+        let border_alpha = if native_ssd
+            || maximized_or_fullscreen
+            || self.config.window_decorations == WindowDecorations::None
+        {
+            0.0
+        } else {
+            preset::style(self.config.ui_preset).window_border_alpha
+        };
+        let outline = WindowOutline {
+            corner_radius,
+            border_color: rgba(display_theme.foreground, border_alpha),
+            border_width: (1.0 * layout.scale).max(1.0),
+        };
         cost.grid = lag::millis(started);
         if let Some(renderer) = &mut self.renderer {
             renderer.draw(
@@ -2510,6 +2723,7 @@ impl App {
                 &frame.lines,
                 frame.clip,
                 rgba(display_theme.background, self.config.opacity),
+                outline,
                 &mut cost,
             );
         }
@@ -2975,6 +3189,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() {
             return;
         }
+        self.supports_native_ssd = detect_native_ssd(event_loop);
         let (face, points) = (self.config.face(), self.config.font_size);
         let cache = fonts::cache_path();
         let quick_loader = {
@@ -2997,7 +3212,7 @@ impl ApplicationHandler<UserEvent> for App {
             .with_inner_size(LogicalSize::new(960.0, 600.0))
             .with_transparent(true)
             .with_visible(false)
-            .with_decorations(self.config.window_decorations);
+            .with_decorations(self.wants_native_decorations());
         #[cfg(target_os = "linux")]
         let attributes = WindowAttributesExtWayland::with_name(attributes, class, class);
         #[cfg(target_os = "linux")]
@@ -3402,6 +3617,13 @@ impl ApplicationHandler<UserEvent> for App {
                 button,
                 ..
             } => {
+                if button == MouseButton::Left
+                    && let Some(dir) = self.csd_resize_under_cursor()
+                    && let Some(window) = &self.window
+                {
+                    let _ = window.drag_resize_window(dir);
+                    return;
+                }
                 if self.show_tab_bar()
                     && self
                         .layout()
