@@ -8,12 +8,18 @@ Tabs are native, with no tmux involved.
 ![Koral with a folded command, an image, and command status on the right](assets/screenshot.png)
 
 Koral runs on Linux under Wayland and is developed on Hyprland.
+As of v1.2.2, `window_decorations` accepts `auto`, `ssd`, `csd`, and `none`.
+When server-side decorations (SSD) are requested but unavailable, Koral
+falls back to client-side decorations (CSD).
 
 ## Install
 
 ```sh
 yay -S koral-bin
 ```
+
+A prebuilt Linux x86_64 tarball is available from the
+[v1.2.2 release](https://github.com/mafuzyk/koral/releases/tag/v1.2.2).
 
 To build from source (edition 2024, Rust >= 1.88):
 
