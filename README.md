@@ -31,7 +31,7 @@
 <h2 align="center">Installation</h2>
 
 ```sh
-# Arch Linux STABLE (1.2.1 — AUR / packaging/arch/PKGBUILD)
+# Arch Linux stable (AUR)
 paru -S koral-bin
 
 # Arch Linux 2.0 alpha / nightly (packaging/aur/koral-bin-nightly/PKGBUILD)
@@ -42,8 +42,8 @@ nix run github:mafuzyk/koral
 
 # Prebuilt Linux x86_64 tarball (latest stable)
 curl -fsSLO https://github.com/mafuzyk/koral/releases/latest/download/koral-x86_64-linux.tar.gz
-# For the v2.0.0-alpha.5 prerelease, use this download instead:
-# curl -fsSLO https://github.com/mafuzyk/koral/releases/download/v2.0.0-alpha.5/koral-x86_64-linux.tar.gz
+# For the v2.0.0-alpha.6 Linux prerelease, use this download instead:
+# curl -fsSLO https://github.com/mafuzyk/koral/releases/download/v2.0.0-alpha.6/koral-x86_64-linux.tar.gz
 tar -xzf koral-x86_64-linux.tar.gz
 install -Dm755 koral ~/.local/bin/koral
 ```
@@ -55,6 +55,8 @@ install -Dm755 koral ~/.local/bin/koral
 
 Download the portable ZIP or per-user MSI from the
 [2.0.0-alpha.5 prerelease](https://github.com/mafuzyk/koral/releases/tag/v2.0.0-alpha.5).
+The [2.0.0-alpha.6 prerelease](https://github.com/mafuzyk/koral/releases/tag/v2.0.0-alpha.6)
+ships Linux binaries only.
 For the portable ZIP, extract the whole archive and open `koral-gui.exe`.
 This preview is a native x86-64 Windows build with ConPTY and the shared
 GPU renderer. No WSL, MSYS2 or Sharky installation is required.
