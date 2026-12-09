@@ -1,36 +1,45 @@
-# Koral
+<div align="center">
 
-A Rust terminal with native sharky shell support. It understands
-[sharky](https://github.com/mafuzyk/sharky-shell) commands as units: each one can
-fold, shows its status and duration, and can be copied or jumped to on its own.
-Tabs are native, with no tmux involved.
+<h1>Koral</h1>
 
-![Koral with a folded command, an image, and command status on the right](assets/screenshot.png)
+<p>A Wayland terminal that lets you fold one command's output without losing the next prompt.</p>
 
-Koral runs on Linux under Wayland and is developed on Hyprland.
-As of v1.2.2, `window_decorations` accepts `auto`, `ssd`, `csd`, and `none`.
-When server-side decorations (SSD) are requested but unavailable, Koral
-falls back to client-side decorations (CSD).
+<p><a href="https://github.com/mafuzyk/koral/releases/tag/v1.2.2">Stable 1.2.2 · Linux</a> · <a href="https://github.com/mafuzyk/koral/tree/main">2.0 preview</a></p>
 
-## Install
+<img src="assets/screenshot.png" alt="A folded Sharky command above an inline image, with exit status beside the output" />
+
+</div>
+
+## Start here
+
+With [Sharky](https://github.com/mafuzyk/sharky-shell), each command gets a marker and a duration. Click the marker to fold a long build log, or press `Ctrl+Shift+G` to copy just that command's output. If you use another shell, you still get tabs, splits, scrollback search and inline images. Command navigation needs the marks Sharky emits.
+
+### Install on Linux x86-64
+
+On Arch, install [`koral-bin`](https://aur.archlinux.org/packages/koral-bin) with your AUR helper. Or download the [stable tarball](https://github.com/mafuzyk/koral/releases/download/v1.2.2/koral-x86_64-linux.tar.gz) and its [SHA256SUMS](https://github.com/mafuzyk/koral/releases/download/v1.2.2/SHA256SUMS) into an empty directory. From that directory:
 
 ```sh
-yay -S koral-bin
+sha256sum -c SHA256SUMS
+tar -xzf koral-x86_64-linux.tar.gz koral
+install -Dm755 koral "$HOME/.local/bin/koral"
+"$HOME/.local/bin/koral" --version
 ```
 
-A prebuilt Linux x86_64 tarball is available from the
-[v1.2.2 release](https://github.com/mafuzyk/koral/releases/tag/v1.2.2).
+The last command should print `koral 1.2.2`. Run the binary without `--version` to open a terminal in your Wayland session.
 
-To build from source (edition 2024, Rust >= 1.88):
+<details>
+<summary>Build the stable source instead (Rust or Nix)</summary>
+
+Use a checkout of [the stable branch](https://github.com/mafuzyk/koral/tree/stable). The [manifest](Cargo.toml) specifies Rust 1.88 or newer, edition 2024.
 
 ```sh
-cargo build --release
+cargo build --release --locked
 ./target/release/koral
 ```
 
-With Nix: `nix run .` builds and starts Koral, `nix build .#` builds it in the store.
+The [Nix flake](flake.nix) also provides the source package as `nix build .#koral` on x86-64 Linux.
 
-The default font is IosevkaTerm Nerd Font Mono. The settings tab lists the fixed-width fonts on your system and built-in colour themes. A font that is missing or proportional is replaced by a fixed-width one, and the settings tab says so.
+</details>
 
 ## Shortcuts
 
@@ -67,6 +76,8 @@ and `file` links open, through `xdg-open`.
 
 ## Configuration
 
+The default font is IosevkaTerm Nerd Font Mono. If it is missing or proportional, Settings shows which fixed-width font Koral uses instead.
+
 Use the gear in the tab strip (`ctrl+shift+,`) to open the Settings tab, or edit `~/.config/koral/config.sharky` (changes reload automatically):
 
 ```
@@ -87,9 +98,11 @@ bind ctrl+shift+n new_tab
 bind ctrl+shift+t unbind
 ```
 
+On Wayland, `polyp window_decorations auto` lets Koral choose the title bar. You can request `ssd` (compositor), `csd` (Koral) or `none`. If the compositor cannot draw a requested title bar, Koral draws its own.
+
 Built-in themes (`koral`, `sharky`, `terminal`, `dracula`, `catppuccin-mocha`, `catppuccin-macchiato`, `catppuccin-frappe`, `catppuccin-latte`, `tokyo-night`, `gruvbox-dark`, `nord`, `rose-pine`, `one-dark`, `solarized-dark`) can be selected in the Settings tab with a live preview palette or set with `polyp theme`. `font_weight` goes from 100 to 900, `scrollback` from `0` to `1000000`, `clipboard_read` controls OSC 52 clipboard reads, and `bind <shortcut> <action>` overrides or unbinds shortcuts. With `polyp theme sharky` (default), colours come from `theme.sharky`.
 
-With `matugen on`, Koral adds its template to your matugen config and takes its
+With `polyp matugen on`, Koral adds its template to your matugen config and takes its
 colours from the next wallpaper change.
 
 ## CLI & Remote Control
@@ -106,11 +119,7 @@ koral ctl list
 
 Running terminals listen on `$KORAL_SOCKET` (`$XDG_RUNTIME_DIR/koral-<pid>.sock`) with `0600` permissions.
 
-## Without sharky
-
-The shell comes from `$KORAL_SHELL`, then the `shell` config key, then sharky if found on
-`PATH`, then `$SHELL`. Any shell works as a plain terminal with tabs, search, links, images
-and video. Folds, status and prompt jumps need the marks sharky prints.
+To pick your shell, set `KORAL_SHELL` or the `shell` option in your config. Otherwise, Koral looks for Sharky on `PATH` or in `~/.local/bin` before falling back to `$SHELL`.
 
 ## Images and video
 
